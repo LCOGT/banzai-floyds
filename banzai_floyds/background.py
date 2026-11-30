@@ -255,7 +255,7 @@ def fit_background(data: Table, read_noise: float, spatial_background_order: int
 
 class BackgroundFitter(Stage):
     """Fitter for the background as a single 2d fit over every pixel (Kelson 2003, PASP 115, 688).
-    
+
     The background is a tensor product of cubic B-splines in wavelength and a Legendre polynomial along the slit,
 
         B(λ, y) = Σ_jk c_jk B_j(λ) L_k(y_order),

@@ -335,7 +335,7 @@ def trace_order(data, error, order_height, initial_center, initial_center_x,
     # The matched filter needs filter_width // 2 columns on each side, so stay that far from the chip edge
     x_min = int(max(x_min, filter_width // 2))
     x_max = int(min(x_max, data.shape[1] - filter_width // 2))
-    # Start tracing at the center of the order, step right until you get to the end. Then starting from the 
+    # Start tracing at the center of the order, step right until you get to the end. Then starting from the
     # center again, step left until you get to the end.
     for steps in [(initial_center_x, x_max, step_size), (initial_center_x - step_size, x_min, -step_size)]:
         previous_center = initial_center

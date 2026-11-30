@@ -30,7 +30,7 @@ from banzai_floyds.utils.wavelength_utils import bin_order_to_1d
 logger = get_logger()
 
 
-# Shared pool for the per-row centroid fits in `_trace_centroids`. 
+# Shared pool for the per-row centroid fits in `_trace_centroids`.
 _TRACE_POOL = ThreadPoolExecutor(max_workers=min(8, (os.cpu_count() or 1)))
 
 
@@ -880,7 +880,7 @@ def _invert_wavelength_polynomial(x_of_wavelength, domain, dispersion_guess, deg
     Invert x(wavelength) to get wavelength(x) as a Legendre polynomial over the order domain.
 
     Evaluates `x_of_wavelength` on a dense wavelength grid (padded beyond the measured range so the
-    sampled x values cover the full order `domain`), then fits wavelength as a function of x. 
+    sampled x values cover the full order `domain`), then fits wavelength as a function of x.
 
     Parameters
     ----------
