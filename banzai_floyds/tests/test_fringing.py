@@ -6,7 +6,9 @@ from types import SimpleNamespace
 from banzai_floyds.fringe import FringeMaker, FringeCorrector, FringeLoader
 from banzai_floyds.fringe import fringe_interpolation_coefficients, fringe_fit_region, find_fringe_offset
 from banzai_floyds.fringe import inpaint_fringe, interpolable_region, FringeExtractor, FRINGE_EDGE_PAD
-from banzai_floyds.fringe import object_mask
+from banzai_floyds.fringe import MAX_FRINGE_OFFSET_Y
+from banzai_floyds.fringe import object_mask, mix_object_fringe
+from banzai_floyds import fringe as fringe_module
 from banzai_floyds.frames import MIN_FRINGE_VALUE, MAX_FRINGE_VALUE, NoUsableFringePattern
 from banzai_floyds.frames import FLOYDSObservationFrame
 from banzai.data import CCDData
@@ -494,11 +496,16 @@ def make_fake_lamp_flat(fringe_offset=0.0, fringe_offset_x=0.0, filename='flat.f
 
 
 class FakeFrameFactory:
-    """Opens a fake processed lamp flat per database record, and chokes on one of them."""
+    """Opens a fake processed lamp flat per database record, and fails on the ones named for a failure."""
     def open(self, file_info, runtime_context):
         if file_info['filename'] == 'unopenable.fits':
             raise IOError('this flat is corrupt')
-        return make_fake_lamp_flat(filename=file_info['filename'])
+        if file_info['filename'] == 'unreadable.fits':
+            return None
+        flat = make_fake_lamp_flat(filename=file_info['filename'])
+        if file_info['filename'] == 'no_fringe.fits':
+            flat.fringe = None
+        return flat
 
 
 def test_open_same_block_flats_skips_the_ones_that_do_not_open():
@@ -582,6 +589,25 @@ def test_fringe_loader_gets_the_narrow_slit_pattern_for_a_wide_slit_frame():
     # A frame through the narrow slit already has the right pattern from its own flats
     image = SimpleNamespace(slit_width=2.0, object_fringe=None, meta={})
     stage.load_object_fringe(image)
+    assert image.object_fringe is None
+    assert 'L1IDFRNO' not in image.meta
+
+
+@pytest.mark.parametrize('filename', ['unopenable.fits', 'unreadable.fits', 'no_fringe.fits'])
+def test_an_unusable_narrow_slit_pattern_falls_back_to_the_frames_own(filename):
+    np.random.seed(90212)
+    db_address = seed_lampflat_database([
+        {'filename': filename, 'instrument_id': 1, 'is_master': True, 'is_bad': False,
+         'dateobs': datetime(2023, 1, 1), 'good_after': datetime(2000, 1, 1), 'good_until': datetime(3000, 1, 1),
+         'public_date': datetime(2023, 1, 1)},
+    ])
+    image = SimpleNamespace(blockid=42, proposal='science', instrument=SimpleNamespace(id=1), slit_width=6.0,
+                            dateobs=datetime(2023, 1, 2), object_fringe=None, meta={})
+    stage_context = context.Context({'FRINGE_CUTOFF_WAVELENGTH': 6000.0, 'db_address': db_address,
+                                     'CALIBRATION_SET_CRITERIA': {'LAMPFLAT': ['slit_width']},
+                                     'FRAME_FACTORY': 'banzai_floyds.tests.test_fringing.FakeFrameFactory'})
+    # The narrow slit pattern is optional, so failing to get it must not cost the frame its own correction
+    FringeLoader(stage_context).load_object_fringe(image)
     assert image.object_fringe is None
     assert 'L1IDFRNO' not in image.meta
 
@@ -854,7 +880,7 @@ def test_source_flux_does_not_follow_the_slit_row_rounding():
     frame.data[:, :] = 0.0
     frame.data[in_order] = source[in_order]
 
-    continuum = fit_science_source_flux(frame, 6000.0)
+    continuum, _ = fit_science_source_flux(frame, 6000.0)
     in_region = np.logical_and(np.logical_and(in_order, frame.wavelengths.data >= 6000.0),
                                continuum > 0)
     rounding_error = slit_positions - np.round(slit_positions)
@@ -977,6 +1003,32 @@ def test_a_bright_object_does_not_set_the_sky_fringe_shift():
     assert unmasked.meta['L1FRNGOX'] > 1.5 + 1.0
 
 
+def test_the_saved_fringe_pattern_undoes_an_out_of_range_object_mix(monkeypatch):
+    np.random.seed(77106)
+    sky = generate_fake_science_frame(include_sky=True, include_trace=False)
+    star = generate_fake_science_frame(include_sky=False, flux_normalization=20000.0)
+    sky_pattern = generate_fake_science_frame(include_sky=False, include_trace=False, background=1000.0, fringe=True,
+                                              fringe_offset_x=1.5, fringe_offset=2.0, include_super_fringe=True)
+    star_pattern = generate_fake_science_frame(include_sky=False, include_trace=False, background=1000.0,
+                                               fringe=True, fringe_offset_x=5.5, fringe_offset=2.0,
+                                               include_super_fringe=True)
+    mixes = []
+
+    def exaggerated_mix(sky_fringe, object_pattern, object_fraction, amplitude):
+        mixes.append(mix_object_fringe(sky_fringe, object_pattern, object_fraction, 10.0 * amplitude))
+        return mixes[-1]
+
+    monkeypatch.setattr(fringe_module, 'mix_object_fringe', exaggerated_mix)
+    output_frame = frame_with_object_fringes(sky, star, sky_pattern, star_pattern, star.input_profile_centers)
+    # The mix has to leave the valid range on both sides for this to test anything
+    assert np.any(mixes[0] >= MAX_FRINGE_VALUE)
+    assert np.any(np.logical_and(mixes[0] < MIN_FRINGE_VALUE, sky_pattern.fringe > MIN_FRINGE_VALUE))
+    # Multiplying the saved correction back in recovers the input everywhere, including the pixels the
+    # frame's fringe setter cut out of the pattern
+    original = sky.data * sky_pattern.input_fringe + star.data * star_pattern.input_fringe
+    np.testing.assert_allclose(output_frame.data * output_frame.fringe_correction, original, rtol=1e-10)
+
+
 def test_the_object_shift_is_free_in_y_when_the_sky_fringes_are_too_faint():
     np.random.seed(77105)
     # A bright star with no sky to speak of: the sky's shift cannot be fit, so the master is applied unshifted
@@ -999,3 +1051,17 @@ def test_the_object_shift_is_free_in_y_when_the_sky_fringes_are_too_faint():
     in_trace = np.logical_and(in_trace, np.logical_and(star.wavelengths.data > 8000.0, x2d < 1650))
     # The star's fringes are ~25% here
     assert np.std(output_frame.data[in_trace] / star.data[in_trace] - 1.0) < 0.02
+
+
+def test_an_object_shift_pinned_at_the_y_edge_is_not_applied():
+    np.random.seed(77107)
+    sky = generate_fake_science_frame(include_sky=False, include_trace=False)
+    star = generate_fake_science_frame(include_sky=False, flux_normalization=20000.0)
+    star_pattern = generate_fake_science_frame(include_sky=False, include_trace=False, background=1000.0,
+                                               fringe=True, fringe_offset_x=3.0, fringe_offset=12.0,
+                                               include_super_fringe=True)
+    output_frame = frame_with_object_fringes(sky, star, star_pattern, star_pattern, star.input_profile_centers)
+    assert output_frame.meta['L1FRNGSN'] < FringeCorrector.MIN_FRINGE_SNR
+    # The true y shift is outside the search window, so the fit runs to its edge and is rejected
+    assert abs(output_frame.meta['L1FROBJY']) > MAX_FRINGE_OFFSET_Y - 0.5
+    assert output_frame.meta['L1FROBJS'] == 0.0

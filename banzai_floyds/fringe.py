@@ -410,7 +410,7 @@ def estimate_sky(image, data: np.ndarray, cutoff: float) -> np.ndarray:
     return sky
 
 
-def object_flux_fraction(image, source_flux: np.ndarray, data: np.ndarray, cutoff: float) -> np.ndarray:
+def object_flux_fraction(image, source_flux: np.ndarray, sky: np.ndarray, cutoff: float) -> np.ndarray:
     """
     Fraction of the smooth signal in each pixel that is object rather than sky.
 
@@ -418,7 +418,7 @@ def object_flux_fraction(image, source_flux: np.ndarray, data: np.ndarray, cutof
     ----------
     image: FLOYDSObservationFrame with orders and wavelengths set
     source_flux: 2d array of the smooth sky + object signal from fit_science_source_flux
-    data: 2d array source_flux was fit to
+    sky: 2d array of the sky from fit_science_source_flux
     cutoff: float minimum wavelength in angstroms of the region with fringing
 
     Returns
@@ -428,12 +428,12 @@ def object_flux_fraction(image, source_flux: np.ndarray, data: np.ndarray, cutof
     in_region = np.logical_and(image.orders.data == 1, image.wavelengths.data >= cutoff)
     has_flux = np.logical_and(in_region, source_flux > 0)
     fraction = np.zeros_like(source_flux)
-    fraction[has_flux] = 1.0 - estimate_sky(image, data, cutoff)[has_flux] / source_flux[has_flux]
+    fraction[has_flux] = 1.0 - sky[has_flux] / source_flux[has_flux]
     return np.clip(fraction, 0.0, 1.0)
 
 
 def fit_science_source_flux(image, cutoff: float, smoothing_window: int = 101,
-                            smoothing_order: int = 3, data: np.ndarray = None) -> np.ndarray:
+                            smoothing_order: int = 3, data: np.ndarray = None) -> tuple[np.ndarray, np.ndarray]:
     """
     Estimate the smooth fringe-free signal (sky + object) of a science frame.
 
@@ -456,8 +456,9 @@ def fit_science_source_flux(image, cutoff: float, smoothing_window: int = 101,
 
     Returns
     -------
-    2d array estimate of the fringe-free source + sky from the current frame,
+    continuum: 2d array estimate of the fringe-free source + sky from the current frame,
         the same shape as the image.
+    sky: 2d array of the sky from estimate_sky, zero outside the fringe region
     """
     if data is None:
         data = image.data
@@ -500,7 +501,7 @@ def fit_science_source_flux(image, cutoff: float, smoothing_window: int = 101,
     weight[np.isnan(upper)] = 0.0
     interpolated = (1.0 - weight) * np.nan_to_num(lower) + weight * np.nan_to_num(upper)
     continuum[in_region] = sky[in_region] + interpolated
-    return continuum
+    return continuum, sky
 
 
 class FringeExtractor(Stage):
@@ -748,7 +749,10 @@ def fit_object_fringe(image, source_flux: np.ndarray, object_fraction: np.ndarra
                                                           data=image.data - fringed_sky)
     if image.object_fringe is None:
         amplitude = max(amplitude, 1.0)
-    if abs(x_offset) > x_max_offset - 0.5:
+    at_edge = abs(x_offset) > x_max_offset - 0.5
+    if y_max_offset > 0:
+        at_edge = at_edge or abs(y_offset) > y_max_offset - 0.5
+    if at_edge:
         snr = 0.0
     object_pattern = shift_fringe_pattern(image, coefficients, valid, x_offset, y_offset, cutoff)
     return object_pattern, x_offset, y_offset, snr, amplitude
@@ -877,13 +881,13 @@ class FringeCorrector(Stage):
 
     Notes
     -----
-    The sky fully illuminates the slit like the lamp does, so its fringes are the flat's, shifted by flexure. 
+    The sky fully illuminates the slit like the lamp does, so its fringes are the flat's, shifted by flexure.
     An object narrower than the slit puts a smaller range of wavelengths on each pixel, so its fringes are stronger
     than a wide slit flat's and are displaced by where the object sits in the slit. We fit a second shift
     and an amplitude on the pixels the object dominates, against a narrow slit pattern if the loader found
     one. If the object's fringes are detected (L1FROBJS of at least MIN_OBJECT_FRINGE_SNR), each pixel is
     corrected with the two patterns in proportion to its object and sky flux.
-    
+
     The object's share (vs. sky) of the flux in each pixel is measured from the data rather than from a
     fitted profile, which is not available until after this stage. It is set to zero outside the mask, so that
     a cosmic ray or a second source cannot pull in the object's pattern. With no object detected, the mask is
@@ -906,11 +910,13 @@ class FringeCorrector(Stage):
 
         on_object = object_mask(image, self.OBJECT_MASK_HALF_WIDTH)
         sky_pixels = np.logical_not(on_object)
-        source_flux = fit_science_source_flux(image, cutoff)
+        source_flux, _ = fit_science_source_flux(image, cutoff)
         # Do an iterative fit on the fringe shift
         # First pass: subtract the sky and then fits the shift
-        x_offset, y_offset, fringe_snr, _ = fit_fringe_shift(image, source_flux, fringe_coefficients,
-                                                             fringe_samplable, cutoff, pixels=sky_pixels)
+        x_offset, y_offset, fringe_snr, _ = fit_fringe_shift(
+            image, source_flux, fringe_coefficients,
+            fringe_samplable, cutoff, pixels=sky_pixels
+        )
         if fringe_snr < self.MIN_FRINGE_SNR:
             logger.warning(f'Fringe S/N of {fringe_snr:.1f} is too low to constrain the '
                            'pattern shift. Applying the master fringe unshifted.', image=image)
@@ -923,15 +929,17 @@ class FringeCorrector(Stage):
         defringed = image.data.copy()
         first_pass_valid = first_pass > MIN_FRINGE_VALUE
         defringed[first_pass_valid] /= first_pass[first_pass_valid]
-        source_flux = fit_science_source_flux(image, cutoff, data=defringed)
+        source_flux, sky = fit_science_source_flux(image, cutoff, data=defringed)
         if fringe_snr >= self.MIN_FRINGE_SNR:
             # Then use the defringed data as the model for the sky in the second pass to fit the final shift
-            x_offset, y_offset, _, _ = fit_fringe_shift(image, source_flux, fringe_coefficients,
-                                                        fringe_samplable, cutoff, pixels=sky_pixels)
+            x_offset, y_offset, _, _ = fit_fringe_shift(
+                image, source_flux, fringe_coefficients,
+                fringe_samplable, cutoff, pixels=sky_pixels
+            )
         fringe_correction = shift_fringe_pattern(image, fringe_coefficients, fringe_samplable,
                                                  x_offset, y_offset, cutoff)
 
-        object_fraction = object_flux_fraction(image, source_flux, defringed, cutoff)
+        object_fraction = object_flux_fraction(image, source_flux, sky, cutoff)
         object_fraction[sky_pixels] = 0.0
         object_pattern, object_x, object_y, object_snr, amplitude = fit_object_fringe(
             image, source_flux, object_fraction, fringe_correction, cutoff,
@@ -939,10 +947,13 @@ class FringeCorrector(Stage):
         )
         if object_snr >= self.MIN_OBJECT_FRINGE_SNR:
             fringe_correction = mix_object_fringe(fringe_correction, object_pattern, object_fraction, amplitude)
-        to_correct = fringe_correction > MIN_FRINGE_VALUE
-        image.data[to_correct] /= fringe_correction[to_correct]
-        image.uncertainty[to_correct] /= fringe_correction[to_correct]
-        divide_binned_data(image, fringe_correction, to_correct)
+        # Divide by the pattern the frame stores, after its setter has cut it to the valid range, so the saved
+        # FRINGE extension undoes exactly the correction that was applied
+        image.fringe = fringe_correction
+        to_correct = image.fringe > 0
+        image.data[to_correct] /= image.fringe[to_correct]
+        image.uncertainty[to_correct] /= image.fringe[to_correct]
+        divide_binned_data(image, image.fringe, to_correct)
         image.meta['L1FRNGSN'] = (fringe_snr, 'Matched filter S/N of the fringe pattern')
         image.meta['L1FRNGOX'] = (x_offset, 'Fringe pattern x offset (pixels)')
         image.meta['L1FRNGOY'] = (y_offset, 'Fringe pattern y offset (pixels)')
@@ -952,10 +963,8 @@ class FringeCorrector(Stage):
         image.meta['L1FROBJA'] = (amplitude, 'Object fringe amplitude')
         image.meta['L1STATFR'] = (1, 'Status flag for fringe frame correction')
 
-        image.fringe = fringe_correction
-
         # Save the data / continuum which is the fringe on the science frame used to fit the shift
-        pattern = extract_fringe_pattern(image, source_flux, fringe_correction, cutoff)
+        pattern = extract_fringe_pattern(image, source_flux, image.fringe, cutoff)
         image.add_or_update(ArrayData(pattern.astype(np.float32), name='FRINGE_MEASURED',
                                       meta=fits.Header()))
         return image
@@ -1021,7 +1030,16 @@ class FringeLoader(FLOYDSCalibrationUser):
                            'Using the pattern of this slit.', image=image)
             return
         frame_factory = import_utils.import_attribute(self.runtime_context.FRAME_FACTORY)()
-        narrow_frame = frame_factory.open(banzai.dbs.cal_record_to_file_info(record), self.runtime_context)
+        try:
+            narrow_frame = frame_factory.open(banzai.dbs.cal_record_to_file_info(record), self.runtime_context)
+        except Exception:
+            logger.error(f'Error opening the {self.OBJECT_FRINGE_SLIT_WIDTH}" slit fringe frame {record.filename}. '
+                         f'Using the pattern of this slit. {format_exception()}', image=image)
+            return
+        if narrow_frame is None or narrow_frame.fringe is None:
+            logger.warning(f'The {self.OBJECT_FRINGE_SLIT_WIDTH}" slit fringe frame {record.filename} has no '
+                           'fringe pattern. Using the pattern of this slit.', image=image)
+            return
         image.object_fringe = narrow_frame.fringe
         image.meta['L1IDFRNO'] = (narrow_frame.filename, 'ID of object fringe frame')
 

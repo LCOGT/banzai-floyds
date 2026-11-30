@@ -13,6 +13,7 @@ import pytest
 import tempfile
 from types import SimpleNamespace
 from banzai import context
+from astropy.table import Table
 from numpy.polynomial.legendre import Legendre
 from banzai_floyds.utils.fitting_utils import sigma_to_fwhm, fwhm_to_sigma
 from banzai_floyds.utils.fitting_utils import voigt, MAX_GAMMA_RATIO
@@ -82,6 +83,24 @@ def test_stack_slit_profile_ignores_masked_pixels():
     _, masked_flux, _ = stack_slit_profile(chunk, exclude_edge=ProfileFitter.SLIT_EDGE_MARGIN)
 
     np.testing.assert_allclose(masked_flux, stacked_flux, rtol=0.05)
+
+
+def test_median_stack_error_matches_its_scatter_when_column_noise_varies():
+    np.random.seed(20802346)
+    n_columns, height = 41, 4001
+    # Noise spread over a factor of 10 between columns
+    sigma = np.exp(np.linspace(0.0, np.log(10.0), n_columns))
+    x, y = np.meshgrid(np.arange(n_columns), np.arange(-(height // 2), height // 2 + 1))
+    binned_data = Table({'x': x.ravel(), 'y_order': y.ravel().astype(float),
+                         'order_wavelength_bin': np.full(x.size, 5600.0), 'mask': np.zeros(x.size, dtype=np.uint8),
+                         'data': 100.0 + (sigma[x] * np.random.normal(size=x.shape)).ravel(),
+                         'uncertainty': sigma[x].ravel()})
+    chunk = OrderChunk(height, binned_data, 5500.0, 5700.0)
+    _, stacked_flux, stacked_flux_error = stack_slit_profile(chunk, exclude_edge=0, median=True)
+    # Every slit row is an independent median over the same columns, so their scatter is the median's error
+    np.testing.assert_allclose(stacked_flux_error, np.std(stacked_flux), rtol=0.05)
+    # Scaling the weighted mean's error by sqrt(pi / 2) understates it by ~16% here
+    assert np.std(stacked_flux) > 1.1 * np.sqrt(np.pi / 2.0) / np.sqrt(np.sum(sigma ** -2.0))
 
 
 def test_detect_point_sources_finds_the_object():

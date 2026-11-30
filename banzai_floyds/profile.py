@@ -82,8 +82,10 @@ def stack_slit_profile(chunk: OrderChunk, *, exclude_edge: int, data_keyword: st
         Column of the binned data to stack.
     median : bool, optional
         Take the median of the columns instead of their inverse variance weighted mean. A cosmic ray only hits a
-        few columns, so it does not move the median, while a real object is in all of them. The error is then
-        sqrt(pi / 2) times that of the mean, the efficiency of a median for Gaussian noise.
+        few columns, so it does not move the median, while a real object is in all of them. The error is the
+        asymptotic one of a median, σ² = 1 / (4 n f²) (Kendall & Stuart 1977), with f = Σ 1 / (sqrt(2π) σ_i) / n
+        the mean density of the n covering columns at their common center, so σ = sqrt(π n / 2) / Σ 1 / σ_i.
+        With equal noise in every column this is sqrt(pi / 2) times the error of the mean.
 
     Returns
     -------
@@ -133,7 +135,8 @@ def stack_slit_profile(chunk: OrderChunk, *, exclude_edge: int, data_keyword: st
     stacked_flux_error[stacked] = normalization[stacked] ** -0.5
     if median:
         stacked_flux[stacked] = np.nanmedian(np.where(covered, flux, np.nan)[:, stacked], axis=0)
-        stacked_flux_error[stacked] *= np.sqrt(np.pi / 2.0)
+        n_columns = covered.sum(axis=0)[stacked]
+        stacked_flux_error[stacked] = np.sqrt(0.5 * np.pi * n_columns) / np.sqrt(inverse_variance).sum(axis=0)[stacked]
     return interp_y, stacked_flux, stacked_flux_error
 
 
@@ -997,7 +1000,7 @@ def fit_shape_params(stacked_y: np.ndarray, stacked_flux: np.ndarray, stacked_fl
 
     Notes
     -----
-    The width is held fixed rather than fit with the shape. 
+    The width is held fixed rather than fit with the shape.
     The fits are generally not stable enough to overcome the covariance between the width and the shape.
     """
     sigma = fwhm_to_sigma(fwhm)
