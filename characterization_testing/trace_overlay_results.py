@@ -168,7 +168,11 @@ def trace_record(image) -> dict:
 
     points = image['PROFILEFITS'].data
     profile_peaks = []
+    centers, _, _ = image.profile_fits
     for order_id in image.orders.order_ids:
+        # The object was not extracted in this order
+        if centers[order_id - 1] is None:
+            continue
         domain = image.orders.domains[order_id - 1]
         order_height = int(image.orders.order_heights[order_id - 1])
         columns = np.arange(int(np.ceil(domain[0])), int(np.floor(domain[1])) + 1)
@@ -214,6 +218,8 @@ def trace_frame(path: str) -> tuple:
         image, note, error = reduce_to_stage(path, _context, 'banzai_floyds.extract.Extractor')
         if error is not None:
             return path, None, error
+        if image.profile_fits is None:
+            return path, None, 'no object was detected in the slit'
         record = {'metadata': frame_metadata(path, image), 'note': note, 'trace': trace_record(image)}
         return path, record, None
     except Exception as e:
@@ -293,6 +299,8 @@ def plot_frame(fig, record: dict):
     for order_id in [2, 1]:
         for panel_name in ['background', 'median']:
             row += 1
+            if order_id not in record['orders']:
+                continue
             ax = fig.add_subplot(grid[row, 0], sharex=ax_full)
             plot_order(ax, fig.add_subplot(grid[row, 1]), record['orders'][order_id],
                        record['orders'][order_id]['panels'][panel_name], order_id)

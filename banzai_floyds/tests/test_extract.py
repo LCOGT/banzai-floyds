@@ -156,6 +156,25 @@ def test_an_order_that_was_not_extracted_is_left_out_of_the_combined_spectrum():
     assert np.min(frame['SPECTRUM'].data['wavelength']) >= red_domain[0] - 10.0
 
 
+def test_a_blue_only_frame_is_combined():
+    frame = make_combined_frame(125327)
+    frame.extracted = frame.extracted[frame.extracted['order'] == 2]
+    frame.extracted['flux_unweighted'] = frame.extracted['flux_optimal']
+    frame.extracted['fluxerror_unweighted'] = frame.extracted['fluxerror_optimal']
+    # A loaded standard model the blue order must not be divided by
+    frame.telluric = Table({'wavelength': [0.0, 1e6], 'telluric': [0.5, 0.5]})
+    frame = TelluricCorrector(context.Context({})).do_stage(frame)
+    frame = CombinedExtractor(context.Context({})).do_stage(frame)
+    assert frame.meta['L1ORDSCL'] == 1.0
+    blue_domain = frame.wavelengths.wavelength_domains[1]
+    assert np.max(frame['SPECTRUM'].data['wavelength']) <= blue_domain[1] + 10.0
+    expected = np.interp(frame['SPECTRUM'].data['wavelength'], frame.input_spectrum_wavelengths, frame.input_spectrum)
+    for weighting in ['optimal', 'unweighted']:
+        residuals = frame['SPECTRUM'].data[f'flux_{weighting}'] - expected
+        residuals /= frame['SPECTRUM'].data[f'fluxerror_{weighting}']
+        assert (np.abs(residuals) < 3).sum() > 0.99 * len(frame['SPECTRUM'].data)
+
+
 def overlapping_orders(scale: float, seed: int, snr: float = 50.0) -> tuple[Table, tuple[float, float]]:
     """A smooth spectrum extracted in a red order (4700 - 10000 A, 3.5 A bins) and a blue one (3300 - 5700 A,
     1.7 A bins) whose calibration is off from the red by a factor of 1 / scale."""

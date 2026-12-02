@@ -222,8 +222,11 @@ def order_scale(extracted: Table, overlap: tuple[float, float], reference_order:
     if len(reference) < min_bins:
         return None
     reference = reference[np.argsort(reference['wavelength'])]
-    edges = np.hstack([reference['wavelength'] - reference['binwidth'] / 2.0,
-                       reference['wavelength'][-1] + reference['binwidth'][-1] / 2.0])
+    upper_edges = np.asarray(reference['wavelength'] + reference['binwidth'] / 2.0)
+    edges = np.hstack([reference['wavelength'] - reference['binwidth'] / 2.0, upper_edges[-1]])
+    # A masked reference bin leaves a gap that the bin below it would otherwise stretch across
+    containing_bin = np.clip(np.digitize(scaled['wavelength'], edges) - 1, 0, len(reference) - 1)
+    scaled = scaled[np.asarray(scaled['wavelength']) < upper_edges[containing_bin]]
     flux, flux_error, covered = rebin_inverse_variance(scaled['wavelength'], scaled[flux_key], scaled[error_key],
                                                        edges)
     if covered.sum() < min_bins:

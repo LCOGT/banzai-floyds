@@ -71,6 +71,9 @@ class TelluricMaker(Stage):
         # Nothing was extracted because no object was detected. The 2d frame is still written out.
         if image.extracted is None:
             return image
+        # The telluric bands are all in the red order
+        if RED_ORDER not in image.extracted['order']:
+            return image
         flux_standard = get_standard(image.ra, image.dec, self.runtime_context)
         if flux_standard is None or len(flux_standard) == 0:
             return image
@@ -112,6 +115,11 @@ class TelluricCorrector(Stage):
     def do_stage(self, image):
         # Nothing was extracted because no object was detected. The 2d frame is still written out.
         if image.extracted is None:
+            return image
+        # The telluric bands are all in the red order
+        if RED_ORDER not in image.extracted['order']:
+            image.telluric = Table({'wavelength': image.extracted['wavelength'],
+                                    'telluric': np.ones(len(image.extracted))})
             return image
         in_order = image.extracted['order'] == RED_ORDER
         data = image.extracted[in_order]
