@@ -207,8 +207,11 @@ def slit_throughput(image, order_id: int, wavelength: np.ndarray) -> np.ndarray:
 
 
 def throughput_table(image) -> Table:
+    _, fwhms, _ = image.profile_fits
     tables = []
     for order_id in [1, 2]:
+        if fwhms[order_id - 1] is None:
+            continue
         wavelength = np.sort(np.array(image.extracted['wavelength'][image.extracted['order'] == order_id]))
         tables.append(Table({'wavelength': wavelength, 'order': np.full(len(wavelength), order_id),
                              'throughput': slit_throughput(image, order_id, wavelength)}))
@@ -216,8 +219,8 @@ def throughput_table(image) -> Table:
 
 
 def throughput_at(throughput: Table, wavelength: np.ndarray, order: np.ndarray) -> np.ndarray:
-    values = np.zeros(len(wavelength))
-    for order_id in [1, 2]:
+    values = np.full(len(wavelength), np.nan)
+    for order_id in np.unique(throughput['order']):
         in_order = throughput['order'] == order_id
         values[order == order_id] = np.interp(wavelength[order == order_id], throughput['wavelength'][in_order],
                                               throughput['throughput'][in_order])
@@ -232,6 +235,9 @@ def measure_standard(path: str) -> tuple:
             return path, None, error
         if image.sensitivity is None:
             return path, None, 'FluxSensitivity found no standard at this pointing'
+        # As in FluxSensitivity, a standard missing an order cannot calibrate the frames that have it
+        if image.profile_fits is None or any(center is None for center in image.profile_fits[0]):
+            return path, None, 'the standard was not extracted in both orders'
         reference = reference_spectrum(image.ra, image.dec, _context)
         orders = {}
         for order_id in [1, 2]:
@@ -392,8 +398,9 @@ def calibrate_target(path: str, assignments: dict) -> tuple:
         reference = reference_spectrum(image.ra, image.dec, _context)
 
         sigmas = {order_id: image.wavelengths.lsf_sigma_angstroms(order_id) for order_id in [1, 2]}
+        extracted_orders = [order_id for order_id, center in zip([1, 2], image.profile_fits[0]) if center is not None]
         orders = {}
-        for order_id in [1, 2]:
+        for order_id in extracted_orders:
             data = image.extracted[np.logical_and(image.extracted['order'] == order_id, image.extracted['mask'] == 0)]
             expected = standard_at_resolution(data['wavelength'], reference['wavelength'], reference['flux'],
                                               sigmas[order_id])
@@ -407,6 +414,8 @@ def calibrate_target(path: str, assignments: dict) -> tuple:
         red_resolution = standard_at_resolution(wavelength, reference['wavelength'], reference['flux'], sigmas[1])
         blue_resolution = standard_at_resolution(wavelength, reference['wavelength'], reference['flux'], sigmas[2])
         nearest_order = np.where(wavelength < np.mean(overlap), 2, 1)
+        if len(extracted_orders) == 1:
+            nearest_order[:] = extracted_orders[0]
         expected = np.where(nearest_order == 2, blue_resolution, red_resolution)
         ratio = np.array(spectrum['flux_optimal']) / expected
         slit_prediction = (throughput_at(throughput_table(image), wavelength, nearest_order)
@@ -422,8 +431,10 @@ def calibrate_target(path: str, assignments: dict) -> tuple:
                    'slit_ratio': median_in(wavelength, slit_prediction, GRAY_BAND),
                    'color': (median_in(wavelength, ratio, COLOR_BANDS[0])
                              / median_in(wavelength, ratio, COLOR_BANDS[1])),
-                   'order_seam': (median_in(orders[2]['wavelength'], orders[2]['ratio'], seam_band)
-                                  / median_in(orders[1]['wavelength'], orders[1]['ratio'], seam_band))}
+                   'order_seam': np.nan}
+        if len(orders) == 2:
+            metrics['order_seam'] = (median_in(orders[2]['wavelength'], orders[2]['ratio'], seam_band)
+                                     / median_in(orders[1]['wavelength'], orders[1]['ratio'], seam_band))
         metrics['gray_over_slit'] = metrics['gray'] / metrics['slit_ratio']
         for band in BANDS:
             metrics[f'ratio_{band[0]}_{band[1]}'] = median_in(wavelength, ratio, band)
@@ -468,6 +479,8 @@ def plot_flux_frame(fig, record: dict) -> None:
     ratio_axis.legend(fontsize=7)
     ratio_axis.set_ylabel('calibrated / reference')
     for order_id, color in [(2, 'C0'), (1, 'C3')]:
+        if order_id not in record['orders']:
+            continue
         order = record['orders'][order_id]
         order_axis.plot(order['wavelength'], smoothed(order['ratio']), color=color, lw=0.7,
                         label=f'{ORDER_NAMES[order_id]} order, before stitching')

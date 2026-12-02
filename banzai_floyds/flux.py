@@ -6,6 +6,10 @@ import numpy as np
 from banzai_floyds.utils.flux_utils import expected_standard_flux, fit_sensitivity, evaluate_sensitivity
 from astropy.table import Table
 from banzai.utils import import_utils
+from banzai.logs import get_logger
+
+
+logger = get_logger()
 
 
 class FluxSensitivity(Stage):
@@ -31,6 +35,15 @@ class FluxSensitivity(Stage):
             return image
         flux_standard = get_standard(image.ra, image.dec, self.runtime_context)
         if flux_standard is None or len(flux_standard) == 0:
+            return image
+        # A standard missing an order would leave the science frames that use it with no sensitivity there
+        if not np.isin([1, 2], image.extracted['order']).all():
+            if image.sensitivity is None:
+                logger.error('The standard was not extracted in both orders and there is no master sensitivity.',
+                             image=image)
+                return None
+            logger.warning('The standard was not extracted in both orders, so it is calibrated with the master '
+                           'sensitivity rather than replacing it.', image=image)
             return image
         flux_standard.sort('wavelength')
         sensitivity = np.zeros_like(image.extracted['wavelength'].data)
