@@ -2,10 +2,10 @@ from banzai.stages import Stage
 import numpy as np
 from astropy.table import Table
 from banzai.logs import get_logger
-from banzai_floyds.utils.binning_utils import rebin_data_combined, rebin_inverse_variance
+from banzai_floyds.utils.binning_utils import rebin_data_combined, smoothed_bin_average
 from banzai_floyds.utils.flux_utils import sensitivity_correction
 from banzai_floyds.utils.fitting_utils import poisson_model_uncertainty
-from banzai_floyds.utils.fitting_utils import robust_least_squares, parameter_variances
+from banzai_floyds.utils.fitting_utils import robust_least_squares
 
 
 logger = get_logger()
@@ -185,9 +185,10 @@ class Extractor(Stage):
         return image
 
 
-def order_scale(extracted: Table, overlap: tuple[float, float], reference_order: int = 1, scaled_order: int = 2,
-                flux_key: str = 'flux_optimal', error_key: str = 'fluxerror_optimal',
-                min_bins: int = 10) -> tuple[float, float] | None:
+def order_scale(extracted: Table, overlap: tuple[float, float], lsf_sigmas: tuple[float, float],
+                reference_order: int = 1, scaled_order: int = 2, flux_key: str = 'flux_optimal',
+                error_key: str = 'fluxerror_optimal', min_bins: int = 10,
+                min_coverage: float = 0.99) -> tuple[float, float] | None:
     """
     Find the scale factor to match the flux in each order in the overlapping wavelength region.
 
@@ -197,6 +198,8 @@ def order_scale(extracted: Table, overlap: tuple[float, float], reference_order:
         The per order extraction, with 'wavelength', 'binwidth', 'order' and 'mask' columns.
     overlap : tuple[float, float]
         The wavelength range both orders cover.
+    lsf_sigmas : tuple[float, float]
+        Gaussian sigma of the line spread function (Angstroms) of the reference and the scaled order.
     reference_order : int
         The order to scale onto.
     scaled_order : int
@@ -207,31 +210,45 @@ def order_scale(extracted: Table, overlap: tuple[float, float], reference_order:
         The column name for the flux uncertainty.
     min_bins : int
         Minimum number of reference bins in the overlap required to compute the scale.
+    min_coverage : float
+        Minimum fraction of a reference bin's smoothing kernel the scaled order's good samples have to fill.
 
     Returns
     -------
     (s, σ_s), or None if fewer than `min_bins` reference bins in the overlap have both orders.
 
+    Notes
+    -----
+    The blue order resolves lines the red order does not, so it is first smoothed to the red order's resolution,
+    with a Gaussian of σ_k² = σ_ref² - σ_scaled², and averaged over each reference bin's own edges
+    (`smoothed_bin_average`).
     """
+    reference_sigma, scaled_sigma = lsf_sigmas
+    kernel_sigma = np.sqrt(max(reference_sigma ** 2.0 - scaled_sigma ** 2.0, 0.0))
     good = np.logical_and(extracted['mask'] == 0, np.isfinite(extracted[flux_key]))
     good = np.logical_and(good, extracted[error_key] > 0.0)
-    good = np.logical_and(good, extracted['wavelength'] > overlap[0])
-    good = np.logical_and(good, extracted['wavelength'] < overlap[1])
-    reference = extracted[np.logical_and(good, extracted['order'] == reference_order)]
-    scaled = extracted[np.logical_and(good, extracted['order'] == scaled_order)]
-    if len(reference) < min_bins:
+    in_overlap = np.logical_and(extracted['wavelength'] > overlap[0], extracted['wavelength'] < overlap[1])
+    in_kernel = np.logical_and(extracted['wavelength'] > overlap[0] - 5.0 * kernel_sigma,
+                               extracted['wavelength'] < overlap[1] + 5.0 * kernel_sigma)
+    reference = extracted[np.logical_and(np.logical_and(good, in_overlap), extracted['order'] == reference_order)]
+    scaled = extracted[np.logical_and(np.logical_and(good, in_kernel), extracted['order'] == scaled_order)]
+    if len(reference) < min_bins or len(scaled) == 0:
         return None
-    reference = reference[np.argsort(reference['wavelength'])]
-    upper_edges = np.asarray(reference['wavelength'] + reference['binwidth'] / 2.0)
-    edges = np.hstack([reference['wavelength'] - reference['binwidth'] / 2.0, upper_edges[-1]])
-    # A masked reference bin leaves a gap that the bin below it would otherwise stretch across
-    containing_bin = np.clip(np.digitize(scaled['wavelength'], edges) - 1, 0, len(reference) - 1)
-    scaled = scaled[np.asarray(scaled['wavelength']) < upper_edges[containing_bin]]
-    flux, flux_error, covered = rebin_inverse_variance(scaled['wavelength'], scaled[flux_key], scaled[error_key],
-                                                       edges)
+    operator, coverage = smoothed_bin_average(
+        np.asarray(scaled['wavelength'], dtype=float),
+        np.asarray(scaled['binwidth'], dtype=float),
+        np.asarray(reference['wavelength'] - reference['binwidth'] / 2.0),
+        np.asarray(reference['wavelength'] + reference['binwidth'] / 2.0),
+        kernel_sigma
+    )
+    covered = coverage >= min_coverage
     if covered.sum() < min_bins:
         return None
-    flux, flux_error = flux[covered], flux_error[covered]
+    operator = operator[covered]
+    scaled_error = np.asarray(scaled[error_key], dtype=float)
+    flux = operator @ np.asarray(scaled[flux_key], dtype=float)
+    flux_covariance = (operator * scaled_error ** 2.0) @ operator.T
+    flux_error = np.sqrt(np.diag(flux_covariance))
     reference_flux = np.asarray(reference[flux_key][covered], dtype=float)
     reference_error = np.asarray(reference[error_key][covered], dtype=float)
 
@@ -242,8 +259,14 @@ def order_scale(extracted: Table, overlap: tuple[float, float], reference_order:
     reference_weights = reference_error ** -2.0
     initial_guess = np.sum(reference_flux * flux * reference_weights) / np.sum(flux ** 2.0 * reference_weights)
     fit, used = robust_least_squares(residuals, [max(initial_guess, 1e-3)], bounds=([0.0], [np.inf]))
-    variance, = parameter_variances(fit, n_rejected=np.sum(np.logical_not(used)))
-    return float(fit.x[0]), float(np.sqrt(variance))
+    scale = float(fit.x[0])
+    flux, reference_flux, reference_error = flux[used], reference_flux[used], reference_error[used]
+    covariance = np.diag(reference_error ** 2.0) + scale ** 2.0 * flux_covariance[np.ix_(used, used)]
+    gradient = flux / (reference_error ** 2.0 + scale ** 2.0 * flux_error[used] ** 2.0)
+    residual = reference_flux - scale * flux
+    chi2 = residual @ np.linalg.solve(covariance, residual)
+    variance = gradient @ covariance @ gradient / (gradient @ flux) ** 2.0 * chi2 / max(used.sum() - 1, 1)
+    return scale, float(np.sqrt(variance))
 
 
 class CombinedExtractor(Stage):
@@ -272,7 +295,8 @@ class CombinedExtractor(Stage):
         if len(extracted_orders) == 2:
             overlap = (max(domain[0] for domain in image.wavelengths.wavelength_domains),
                        min(domain[1] for domain in image.wavelengths.wavelength_domains))
-            measured = order_scale(image.extracted, overlap)
+            lsf_sigmas = (image.wavelengths.lsf_sigma_angstroms(1), image.wavelengths.lsf_sigma_angstroms(2))
+            measured = order_scale(image.extracted, overlap, lsf_sigmas)
             if measured is not None:
                 scale, scale_error = measured
                 image.meta['L1ORDSCE'] = (round(scale_error, 4), 'Uncertainty of the order scale')

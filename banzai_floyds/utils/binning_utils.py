@@ -1,5 +1,6 @@
 from astropy.table import Table, vstack
 import numpy as np
+from scipy.special import ndtr
 
 
 def wavelength_bins(wavelength: np.ndarray, edges: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -12,32 +13,34 @@ def wavelength_bins(wavelength: np.ndarray, edges: np.ndarray) -> tuple[np.ndarr
     return centers[bin_number], widths[bin_number]
 
 
-def rebin_inverse_variance(wavelength: np.ndarray, flux: np.ndarray, error: np.ndarray,
-                           edges: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def gaussian_smoother_with_errors(
+    wavelength: np.ndarray, binwidth: np.ndarray, lower_edges: np.ndarray,
+    upper_edges: np.ndarray, kernel_sigma: float
+) -> tuple[np.ndarray, np.ndarray]:
     """
-    The inverse variance weighted mean of the values falling in each bin.
-
-    f = Σ (f_i / σ_i²) / Σ (1 / σ_i²),  σ_f = (Σ 1 / σ_i²)^(-1/2)
+    Build the linear operator to smooth data with a Gaussian kernel, propagating
 
     Returns
     -------
-    flux, error : np.ndarray
-        The mean and its uncertainty in each of the len(edges) - 1 bins, NaN and inf where nothing fell in a bin.
-    covered : np.ndarray
-        True for the bins something fell in.
+    W : np.ndarray
+        Shape (number of bins, number of samples).
+    c : np.ndarray
+        The coverage of each bin.
     """
-    n_bins = len(edges) - 1
-    index = np.digitize(wavelength, edges) - 1
-    inside = np.logical_and(index >= 0, index < n_bins)
-    weights = np.asarray(error[inside], dtype=float) ** -2.0
-    inverse_variance = np.bincount(index[inside], weights, minlength=n_bins)
-    weighted_flux = np.bincount(index[inside], np.asarray(flux[inside], dtype=float) * weights, minlength=n_bins)
-    covered = inverse_variance > 0.0
-    binned_flux = np.full(n_bins, np.nan)
-    binned_error = np.full(n_bins, np.inf)
-    binned_flux[covered] = weighted_flux[covered] / inverse_variance[covered]
-    binned_error[covered] = inverse_variance[covered] ** -0.5
-    return binned_flux, binned_error, covered
+    upper_offset = upper_edges[:, np.newaxis] - wavelength[np.newaxis, :]
+    lower_offset = lower_edges[:, np.newaxis] - wavelength[np.newaxis, :]
+    if kernel_sigma > 0.0:
+        enclosed = ndtr(upper_offset / kernel_sigma) - ndtr(lower_offset / kernel_sigma)
+    else:
+        half_width = binwidth[np.newaxis, :] / 2.0
+        overlap = np.minimum(upper_offset, half_width) - np.maximum(lower_offset, -half_width)
+        enclosed = np.clip(overlap, 0.0, None) / binwidth[np.newaxis, :]
+    weights = enclosed * binwidth[np.newaxis, :] / (upper_edges - lower_edges)[:, np.newaxis]
+    coverage = weights.sum(axis=1)
+    operator = np.zeros_like(weights)
+    covered = coverage > 0.0
+    operator[covered] = weights[covered] / coverage[covered, np.newaxis]
+    return operator, coverage
 
 
 def bin_data(data, uncertainty, wavelengths, orders, mask=None):
