@@ -2,7 +2,7 @@ from banzai.stages import Stage
 import numpy as np
 from astropy.table import Table
 from banzai.logs import get_logger
-from banzai_floyds.utils.binning_utils import rebin_data_combined, smoothed_bin_average
+from banzai_floyds.utils.binning_utils import rebin_data_combined, gaussian_smoother_with_errors
 from banzai_floyds.utils.flux_utils import sensitivity_correction
 from banzai_floyds.utils.fitting_utils import poisson_model_uncertainty
 from banzai_floyds.utils.fitting_utils import robust_least_squares
@@ -221,7 +221,7 @@ def order_scale(extracted: Table, overlap: tuple[float, float], lsf_sigmas: tupl
     -----
     The blue order resolves lines the red order does not, so it is first smoothed to the red order's resolution,
     with a Gaussian of σ_k² = σ_ref² - σ_scaled², and averaged over each reference bin's own edges
-    (`smoothed_bin_average`).
+    (`gaussian_smoother_with_errors`).
     """
     reference_sigma, scaled_sigma = lsf_sigmas
     kernel_sigma = np.sqrt(max(reference_sigma ** 2.0 - scaled_sigma ** 2.0, 0.0))
@@ -234,7 +234,7 @@ def order_scale(extracted: Table, overlap: tuple[float, float], lsf_sigmas: tupl
     scaled = extracted[np.logical_and(np.logical_and(good, in_kernel), extracted['order'] == scaled_order)]
     if len(reference) < min_bins or len(scaled) == 0:
         return None
-    operator, coverage = smoothed_bin_average(
+    operator, coverage = gaussian_smoother_with_errors(
         np.asarray(scaled['wavelength'], dtype=float),
         np.asarray(scaled['binwidth'], dtype=float),
         np.asarray(reference['wavelength'] - reference['binwidth'] / 2.0),
