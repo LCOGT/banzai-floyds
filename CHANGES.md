@@ -13,8 +13,18 @@ Versions
 - The detection combines the columns with a median, so a cosmic ray in the window, which has not been
   flagged yet, cannot be taken for the object.
 - The object is chosen in the order with the best detection and matched in the other, so both orders
-  extract the same object. An order where it cannot be detected or traced borrows its slit position
-  from the other order (L1DETBRW, L1TRCBRW), instead of the frame being dropped.
+  extract the same object. An order where it cannot be detected or traced is not extracted, and the
+  1d spectrum is the other order alone (L1DETORD, L1XTRORD).
+- An object with no light in either detection window (a very red star, a heavily extinguished
+  transient) is searched for over 6500-9000 Angstroms in the red order (L1DETRED).
+- The blue order is scaled onto the red by a single scale fit across their overlap, with the errors of
+  both orders and outliers rejected (L1ORDSCL, L1ORDSCE), instead of the median of their ratio, which
+  read low at low S/N. The blue order is first smoothed to the red order's resolution, so emission
+  lines in the overlap (H beta, [O III]) no longer pull the scale down, by up to 30% on a faint
+  continuum.
+- A frame extracted in only one order is flux calibrated and combined. A blue-only frame gets unity
+  telluric transmission. A standard extracted in only one order does not become a master
+  sensitivity: it is calibrated with the existing master, or dropped if there is none.
 - The sky's fringe shift is fit only on pixels away from the object's trace. A bright object used to
   set the sky's shift with its own fringes. The object's share of the flux is zeroed outside that
   region, so cosmic rays and other sources do not pull in the object's pattern.

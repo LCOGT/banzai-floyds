@@ -72,6 +72,8 @@ def profile_measurement_points(image, centers: list) -> dict:
     _, fwhms, _ = image.profile_fits
     points = {}
     for order_id in image.orders.order_ids:
+        if centers[order_id - 1] is None:
+            continue
         traces = [center if index == order_id - 1 else None for index, center in enumerate(centers)]
         fwhm_points = measure_chunk_fwhms(
             image.binned_data, image.orders, traces, point_sources,
@@ -277,6 +279,9 @@ def cross_section_record(image) -> dict:
     profile_points = profile_measurement_points(image, centers)
     record = {'orders': {}}
     for order_id in image.orders.order_ids:
+        # The object was not extracted in this order
+        if centers[order_id - 1] is None:
+            continue
         order_height = int(image.orders.order_heights[order_id - 1])
         domain = image.wavelengths.wavelength_domains[order_id - 1]
         in_order = np.logical_and(image.binned_data['order'] == order_id,
@@ -418,6 +423,8 @@ def plot_frame(fig, record: dict):
                                   hspace=0.35, wspace=0.2)
     # Blue on the left so the page reads in the same order as a spectrum
     for column, order_id in enumerate([2, 1]):
+        if order_id not in record['orders']:
+            continue
         for chunk in record['orders'][order_id]['chunks']:
             chunk_id = chunk['measurements']['chunk']
             ax_main = fig.add_subplot(stacks[2 * chunk_id, column])

@@ -33,6 +33,26 @@ def test_sensitivity_stage(mock_standard):
     np.testing.assert_allclose(found_sensitivity, input_sensitivity, atol=0.03)
 
 
+@mock.patch('banzai_floyds.flux.get_standard')
+def test_a_standard_missing_an_order_is_not_made_a_master(mock_standard):
+    np.random.seed(82341)
+    frame = generate_fake_extracted_frame(do_telluric=True)
+    mock_standard.return_value = Table({'flux': frame.input_flux, 'wavelength': frame.extracted['wavelength']})
+    master_sensitivity = frame.sensitivity
+    frame.extracted = frame.extracted[frame.extracted['order'] == 1]
+    stage = FluxSensitivity(context.Context({'CALIBRATION_FRAME_CLASS':
+                                             'banzai_floyds.tests.utils.TestCalibrationFrame',
+                                             'db_address': 'foo.sqlite', 'CALIBRATION_SET_CRITERIA': {},
+                                             'FRAME_FACTORY': 'banzai_floyds.frames.FLOYDSFrameFactory'}))
+    calibrated = stage.do_stage(frame)
+    # It is calibrated with the master it was loaded with rather than becoming one
+    assert calibrated is frame
+    assert calibrated.sensitivity is master_sensitivity
+    # With no master to fall back on, the frame cannot be flux calibrated at all
+    frame._sensitivity = None
+    assert stage.do_stage(frame) is None
+
+
 def test_sensitivity_follows_notch_not_fringes():
     np.random.seed(91724)
     wavelength = np.arange(3300.0, 10000.0, 2.0)

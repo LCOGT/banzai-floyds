@@ -38,6 +38,24 @@ def test_telluric_maker(mock_standard):
     np.testing.assert_allclose(frame.telluric.meta['TELSIGMA'], frame.wavelengths.lsf_sigma_angstroms(1), atol=0.3)
 
 
+@mock.patch('banzai_floyds.telluric.get_standard')
+def test_a_blue_only_frame_has_no_telluric_to_fit_or_correct(mock_standard):
+    np.random.seed(6612)
+    frame = generate_fake_extracted_frame(do_telluric=True, do_sensitivity=False)
+    mock_standard.return_value = Table({'flux': frame.input_flux, 'wavelength': frame.extracted['wavelength']})
+    frame.extracted = frame.extracted[frame.extracted['order'] == 2]
+    loaded_telluric = frame.telluric
+    blue_flux = frame.extracted['flux_optimal'].copy()
+    frame = TelluricMaker(context.Context({'CALIBRATION_FRAME_CLASS': 'banzai_floyds.tests.utils.TestCalibrationFrame',
+                                           'db_address': 'foo.sqlite'})).do_stage(frame)
+    assert frame.telluric is loaded_telluric
+    frame = TelluricCorrector(context.Context({})).do_stage(frame)
+    # Unity transmission over the blue order, so the combined spectrum has a model to interpolate
+    np.testing.assert_array_equal(frame.telluric['wavelength'], frame.extracted['wavelength'])
+    np.testing.assert_array_equal(frame.telluric['telluric'], 1.0)
+    np.testing.assert_array_equal(frame.extracted['flux_optimal'], blue_flux)
+
+
 def test_fit_telluric_recovers_parameters():
     np.random.seed(81237)
     wavelength = np.arange(6700.0, 10000.0, 3.5)
