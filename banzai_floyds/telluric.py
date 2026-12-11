@@ -1,8 +1,7 @@
 from banzai.stages import Stage
 from banzai_floyds.dbs import get_standard
 import numpy as np
-from banzai_floyds.flux import FluxSensitivity
-from banzai_floyds.utils.telluric_utils import fit_telluric, telluric_transmission, scale_to_airmass
+from banzai_floyds.utils.telluric_utils import fit_telluric, telluric_transmission
 from banzai_floyds.utils.telluric_utils import PARAMETERS
 from banzai_floyds.utils.flux_utils import standard_at_resolution, airmass_extinction, sensitivity_knots
 from astropy.table import Table
@@ -18,7 +17,7 @@ def continuum_design(wavelength: np.ndarray, knot_spacing: float) -> np.ndarray:
 
 
 def fit_science_telluric(wavelength: np.ndarray, flux: np.ndarray, flux_error: np.ndarray, standard: dict,
-                         airmass: float, arc_sigma: float, flexible_knot_spacing: float = 150.0,
+                         airmass: float, arc_sigma: float, site: str, flexible_knot_spacing: float = 150.0,
                          stiff_knot_spacing: float = 400.0, water_scatter: float = 0.5,
                          width_prior: float = 0.25) -> dict:
     """
@@ -34,10 +33,12 @@ def fit_science_telluric(wavelength: np.ndarray, flux: np.ndarray, flux_error: n
         Airmass of this frame.
     arc_sigma : float
         Gaussian sigma of the arc lines (Angstroms), which is that of a filled slit.
+    site : str
+        Site the frame was taken at.
     flexible_knot_spacing, stiff_knot_spacing : float
-        Knot spacings (Angstroms) of the two continua the water depth is fit under.
+        Knot spacings (Angstroms) of the two continua the water vapor is fit under.
     water_scatter : float
-        Fractional scatter of the water depth about that of the standard.
+        Fractional scatter of the precipitable water vapor about that of the standard.
     width_prior : float
         Width of the prior on TELSIGMA about that of the standard, as a fraction of `arc_sigma`.
 
@@ -45,28 +46,32 @@ def fit_science_telluric(wavelength: np.ndarray, flux: np.ndarray, flux_error: n
     -------
     dict of the PARAMETERS of the telluric model of this frame, and its AIRMASS
     """
-    initial = {**scale_to_airmass(standard, airmass), 'TELSHIFT': 0.0}
+    initial = {**standard, 'AIRMASS': airmass, 'TELSHIFT': 0.0}
     priors = {'TELSHIFT': (0.0, arc_sigma), 'TELSIGMA': (standard['TELSIGMA'], width_prior * arc_sigma)}
     log_flux, log_flux_error = np.log(flux), flux_error / flux
     # A uniformly lit slit is a top hat sqrt(12) sigma wide, so this range is the whole slit
     flexible, _ = fit_telluric(wavelength, log_flux, log_flux_error,
                                continuum_design(wavelength, flexible_knot_spacing), initial,
-                               ['H2ODEPTH', 'TELSHIFT', 'TELSIGMA'], priors=priors, shift_range=2.0 * arc_sigma)
+                               ['PWV', 'TELSHIFT', 'TELSIGMA'], site, priors=priors, shift_range=2.0 * arc_sigma)
     stiff, stiff_error = fit_telluric(wavelength, log_flux, log_flux_error,
-                                      continuum_design(wavelength, stiff_knot_spacing), flexible, ['H2ODEPTH'])
-    variance = stiff_error['H2ODEPTH'] ** 2.0 + (stiff['H2ODEPTH'] - flexible['H2ODEPTH']) ** 2.0
-    prior_variance = (water_scatter * initial['H2ODEPTH']) ** 2.0
+                                      continuum_design(wavelength, stiff_knot_spacing), flexible, ['PWV'], site)
+    variance = stiff_error['PWV'] ** 2.0 + (stiff['PWV'] - flexible['PWV']) ** 2.0
+    prior_variance = (water_scatter * initial['PWV']) ** 2.0
     if np.isfinite(variance):
-        water_depth = (stiff['H2ODEPTH'] * prior_variance + initial['H2ODEPTH'] * variance) / (variance + prior_variance)
+        pwv = (stiff['PWV'] * prior_variance + initial['PWV'] * variance) / (variance + prior_variance)
     else:
-        water_depth = initial['H2ODEPTH']
-    return {**flexible, 'H2ODEPTH': float(water_depth), 'AIRMASS': airmass}
+        pwv = initial['PWV']
+    return {**flexible, 'PWV': float(pwv)}
 
 
 class TelluricMaker(Stage):
     """
     Fit the telluric model (`telluric_utils.telluric_transmission`) to a flux standard.
     """
+    # mm
+    INITIAL_PWV = 5.0
+    CONTINUUM_KNOT_SPACING = 150.0
+
     def do_stage(self, image):
         # Nothing was extracted because no object was detected. The 2d frame is still written out.
         if image.extracted is None:
@@ -89,17 +94,16 @@ class TelluricMaker(Stage):
         to_fit = np.logical_and(to_fit, expected_flux > 0.0)
         wavelength = np.array(data['wavelength'][to_fit])
         counts = np.array(data['fluxraw_optimal'][to_fit])
-        knots = sensitivity_knots(wavelength, FluxSensitivity.KNOT_SPACING, FluxSensitivity.FRINGE_KNOT_SPACING,
-                                  FluxSensitivity.FRINGE_ONSET)
-        response = BSpline.design_matrix(wavelength, knots, 3).toarray()
-        initial = {'O2DEPTH': 1.0, 'H2ODEPTH': 1.0, 'TELSHIFT': 0.0, 'TELSIGMA': arc_sigma}
+        response = continuum_design(wavelength, self.CONTINUUM_KNOT_SPACING)
+        initial = {'O2COLUMN': 1.0, 'PWV': self.INITIAL_PWV, 'TELSHIFT': 0.0, 'TELSIGMA': arc_sigma,
+                   'AIRMASS': image.airmass}
         # The fringes are tens of sigma on a standard, so nothing is clipped, as in the sensitivity fit
         parameters, _ = fit_telluric(wavelength, np.log(counts / expected_flux[to_fit]),
                                      np.array(data['fluxrawerr_optimal'][to_fit]) / counts, response, initial,
-                                     PARAMETERS, shift_range=2.0 * arc_sigma, clip_sigma=np.inf)
+                                     PARAMETERS, image.site, shift_range=2.0 * arc_sigma, clip_sigma=np.inf)
         image.telluric = Table({'wavelength': data['wavelength'],
-                                'telluric': telluric_transmission(data['wavelength'], parameters)},
-                               meta={**parameters, 'AIRMASS': image.airmass})
+                                'telluric': telluric_transmission(data['wavelength'], parameters, image.site)},
+                               meta=parameters)
         return image
 
 
@@ -124,8 +128,8 @@ class TelluricCorrector(Stage):
         in_order = image.extracted['order'] == RED_ORDER
         data = image.extracted[in_order]
         standard = image.telluric.meta
-        if image.obstype == 'STANDARD' or 'O2DEPTH' not in standard:
-            # The standard's own model, or a master from before the telluric was a model
+        if image.obstype == 'STANDARD' or 'PWV' not in standard:
+            # The standard's own model, or a master from before the telluric was the line-by-line model
             parameters = standard
             telluric_model = np.interp(data['wavelength'], image.telluric['wavelength'], image.telluric['telluric'],
                                        left=1.0, right=1.0)
@@ -138,10 +142,11 @@ class TelluricCorrector(Stage):
             flux_error = np.array(data['fluxerror_optimal'][to_fit])
             if np.median(flux / flux_error) > self.MIN_SNR:
                 parameters = fit_science_telluric(np.array(data['wavelength'][to_fit]), flux, flux_error, standard,
-                                                  image.airmass, image.wavelengths.lsf_sigma_angstroms(RED_ORDER))
+                                                  image.airmass, image.wavelengths.lsf_sigma_angstroms(RED_ORDER),
+                                                  image.site)
             else:
-                parameters = {**scale_to_airmass(standard, image.airmass), 'TELSHIFT': 0.0}
-            telluric_model = telluric_transmission(data['wavelength'], parameters)
+                parameters = {**standard, 'AIRMASS': image.airmass, 'TELSHIFT': 0.0}
+            telluric_model = telluric_transmission(data['wavelength'], parameters, image.site)
 
         for weighting in ['optimal', 'unweighted']:
             image.extracted[f'flux_{weighting}'][in_order] /= telluric_model

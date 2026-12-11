@@ -44,6 +44,8 @@ docs = [
 ]
 
 style = ["pycodestyle"]
+# Only to rebuild banzai_floyds/data/telluric_grid.fits.gz with scripts/make_telluric_grid.py
+telluric = ["telfit"]
 
 [tool.setuptools.packages.find]
 where = ["."]
