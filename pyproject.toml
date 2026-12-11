@@ -67,6 +67,13 @@ name = "pytorch-cpu"
 url = "https://download.pytorch.org/whl/cpu"
 explicit = true
 
+# TelFit's setup.py exits before writing metadata unless cython is already installed
+[[tool.uv.dependency-metadata]]
+name = "telfit"
+version = "1.4.0"
+requires-dist = ["matplotlib", "numpy>=1.6", "scipy>=0.13", "astropy>=0.2", "lockfile", "pysynphot>=0.7",
+                 "fortranformat<1.0", "cython", "requests"]
+
 [project.scripts]
 banzai_floyds_run_realtime_pipeline = "banzai_floyds.main:floyds_run_realtime_pipeline"
 banzai_floyds_create_db = "banzai_floyds.main:create_db"
