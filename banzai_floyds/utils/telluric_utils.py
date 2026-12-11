@@ -1,7 +1,9 @@
 import numpy as np
+import functools
 import importlib.resources
 from collections.abc import Sequence
-from astropy.io import ascii
+from astropy.io import ascii, fits
+from scipy.interpolate import CubicSpline
 from scipy.ndimage import gaussian_filter1d
 from banzai_floyds.utils.fitting_utils import robust_linear_fit, robust_least_squares, parameter_variances
 import os
@@ -31,27 +33,17 @@ TELLURIC_REGIONS = [{'wavelength_min': 5000.0, 'wavelength_max': 5155.0, 'molecu
                     {'wavelength_min': 10500.0, 'wavelength_max': 12500.0, 'molecule': 'H2O'}]
 
 # Parameters of the telluric model, named by the keyword each is saved under in the TELLURIC extension
-PARAMETERS = ('O2DEPTH', 'H2ODEPTH', 'TELSHIFT', 'TELSIGMA')
-TELLURIC_KEYWORDS = {'O2DEPTH': 'O2 optical depth over the template optical depth',
-                     'H2ODEPTH': 'H2O optical depth over the template optical depth',
+PARAMETERS = ('O2COLUMN', 'PWV', 'TELSHIFT', 'TELSIGMA')
+TELLURIC_KEYWORDS = {'O2COLUMN': 'Zenith dry air column over that of the site model',
+                     'PWV': '[mm] Zenith precipitable water vapor',
                      'TELSHIFT': '[Angstrom] Offset of the telluric lines',
                      'TELSIGMA': '[Angstrom] Gaussian sigma of the telluric lines',
-                     'AIRMASS': 'Airmass the telluric depths are for'}
-PARAMETER_BOUNDS = {'O2DEPTH': (0.0, 5.0), 'H2ODEPTH': (0.01, 5.0), 'TELSHIFT': (-np.inf, np.inf),
+                     'AIRMASS': 'Airmass the telluric columns are along'}
+PARAMETER_BOUNDS = {'O2COLUMN': (0.5, 1.5), 'PWV': (0.05, 60.0), 'TELSHIFT': (-np.inf, np.inf),
                     'TELSIGMA': (1.0, 30.0)}
-# Blue edge of the 9400 A water band, which is more saturated than the bluer H2O TELLURIC_REGIONS
-RED_WATER_BAND_BLUE_EDGE = 8700.0
-RED_WATER_BAND_EXPONENT = 0.45
-# Buton et al. 2013, A&A 549, A8 measure 0.58 for O2. and 0.6 for H20
-AIRMASS_EXPONENTS = {'O2DEPTH': 0.58, 'H2ODEPTH': 0.6}
-
-
-def scale_to_airmass(parameters: dict, airmass: float) -> dict:
-    """Telluric model `parameters` with the depths scaled from their AIRMASS to `airmass`,
-    depth ∝ airmass^AIRMASS_EXPONENTS."""
-    scaled = {name: parameters[name] * (airmass / parameters['AIRMASS']) ** exponent
-              for name, exponent in AIRMASS_EXPONENTS.items()}
-    return {**parameters, **scaled, 'AIRMASS': airmass}
+# Extension of each absorber in the telluric grid, and the parameter that is its zenith column
+ABSORBERS = {'O2': 'O2COLUMN', 'H2O': 'PWV'}
+TELLURIC_GRID_FILE = os.path.join(importlib.resources.files('banzai_floyds'), 'data', 'telluric_grid.fits.gz')
 
 
 def estimate_telluric(wavelength, lsf_sigma: float, telluric_model=None):
@@ -67,46 +59,75 @@ def estimate_telluric(wavelength, lsf_sigma: float, telluric_model=None):
     return np.interp(wavelength, telluric_model['wavelength'], telluric_model['telluric'], right=1.0, left=1.0)
 
 
-def template_optical_depths() -> tuple[np.ndarray, dict[str, np.ndarray]]:
-    """Convert transmission to optical depths, split by molecule
-    that can be scaled to fit the telluric absorption in a given spectrum."""
-    wavelength = np.array(TELLURIC_TEMPLATE['wavelength'], dtype=float)
-    optical_depth = -np.log(np.array(TELLURIC_TEMPLATE['telluric'], dtype=float))
-    optical_depths = {component: np.zeros(len(wavelength)) for component in ['O2', 'H2O', 'saturated H2O']}
-    for region in TELLURIC_REGIONS:
-        component = region['molecule']
-        if component == 'H2O' and region['wavelength_min'] > RED_WATER_BAND_BLUE_EDGE:
-            component = 'saturated H2O'
-        in_region = np.logical_and(wavelength >= region['wavelength_min'], wavelength <= region['wavelength_max'])
-        optical_depths[component][in_region] = optical_depth[in_region]
-    return wavelength, optical_depths
+class TelluricGrid:
+    """
+    Transmission of one site through slant columns of dry air and of water, from line-by-line models
+    (LBLRTM, Clough et al. 2005, JQSRT 91, 233, through TelFit, Gullikson et al. 2014, AJ 148, 53) convolved to a
+    resolution finer than FLOYDS. Made by scripts/make_telluric_grid.py.
+    """
+    def __init__(self, hdus: fits.HDUList, site: str):
+        self._splines = {}
+        self._ln_column_ranges = {}
+        for absorber in ABSORBERS:
+            hdu = hdus[f'{site.upper()}_{absorber}']
+            ln_columns = hdu.header['CRVAL2'] + hdu.header['CDELT2'] * np.arange(hdu.data.shape[0])
+            self._splines[absorber] = CubicSpline(ln_columns, np.log(hdu.data.astype(float)), axis=0)
+            self._ln_column_ranges[absorber] = (ln_columns[0], ln_columns[-1])
+        self._sampling = hdu.header['CDELT1']
+        self._wavelength = hdu.header['CRVAL1'] + self._sampling * np.arange(hdu.data.shape[1])
+        self._resolution = hdu.header['RESOLUT']
+
+    @property
+    def wavelength(self) -> np.ndarray:
+        return self._wavelength
+
+    @property
+    def sampling(self) -> float:
+        return self._sampling
+
+    @property
+    def resolution(self) -> float:
+        return self._resolution
+
+    def transmission(self, slant_columns: dict[str, float]) -> np.ndarray:
+        """Transmission at `wavelength` through the slant column of each of the ABSORBERS."""
+        log_transmission = sum(self._splines[absorber](np.clip(np.log(column), *self._ln_column_ranges[absorber]))
+                               for absorber, column in slant_columns.items())
+        return np.exp(log_transmission)
 
 
-TEMPLATE_WAVELENGTH, TEMPLATE_OPTICAL_DEPTHS = template_optical_depths()
+@functools.cache
+def telluric_grid(site: str) -> TelluricGrid:
+    with fits.open(TELLURIC_GRID_FILE) as hdus:
+        return TelluricGrid(hdus, site)
 
 
-def telluric_transmission(wavelength: np.ndarray, parameters: dict) -> np.ndarray:
+def telluric_transmission(wavelength: np.ndarray, parameters: dict, site: str) -> np.ndarray:
     """
     Telluric transmission of a point source.
 
-        T(lambda) = [G(sigma) * exp(-a tau_O2 - w tau_H2O - w^rho tau_9400)](lambda - delta)
+        T(lambda) = [G(sigma) * T_site(X a, X w)](lambda - delta)
 
-    with tau the template optical depths, a and w the depths of O2 and H2O relative to the
-    template (O2DEPTH, H2ODEPTH), rho = RED_WATER_BAND_EXPONENT, G a Gaussian of width sigma (TELSIGMA)
-    and delta (TELSHIFT) the offset of the lines compared to the arc wavelength solution.
+    with T_site the transmission through slant columns of dry air and water (`TelluricGrid`), X the AIRMASS,
+    a the zenith dry air column relative to the site model (O2COLUMN), w the zenith precipitable water vapor
+    (PWV), G a Gaussian that brings the grid to a sigma of TELSIGMA, and delta (TELSHIFT) the offset of the
+    lines compared to the arc wavelength solution.
+
+    The columns scale the line-by-line optical depths before the convolution, so the saturated bands (the A band and
+    the 9400 A water band) and the weak ones each grow with the column as they physically do.
     """
-    optical_depth = (parameters['O2DEPTH'] * TEMPLATE_OPTICAL_DEPTHS['O2']
-                     + parameters['H2ODEPTH'] * TEMPLATE_OPTICAL_DEPTHS['H2O'])
-    # Redward saturated H20 band scales differently than the blue
-    # So add it explicitly here. See Buton et al. 2013
-    optical_depth += parameters['H2ODEPTH'] ** RED_WATER_BAND_EXPONENT * TEMPLATE_OPTICAL_DEPTHS['saturated H2O']
-    sampling = TEMPLATE_WAVELENGTH[1] - TEMPLATE_WAVELENGTH[0]
-    transmission = gaussian_filter1d(np.exp(-optical_depth), parameters['TELSIGMA'] / sampling, mode='nearest')
-    return np.interp(wavelength - parameters['TELSHIFT'], TEMPLATE_WAVELENGTH, transmission, left=1.0, right=1.0)
+    grid = telluric_grid(site)
+    transmission = grid.transmission({absorber: parameters[name] * parameters['AIRMASS']
+                                      for absorber, name in ABSORBERS.items()})
+    sigma = np.sqrt(max(parameters['TELSIGMA'] ** 2.0 - grid.resolution ** 2.0, 0.0))
+    # gaussian_filter1d returns NaN for a zero width
+    if sigma > 0.0:
+        transmission = gaussian_filter1d(transmission, sigma / grid.sampling, mode='nearest')
+    return np.interp(wavelength - parameters['TELSHIFT'], grid.wavelength, transmission, left=1.0, right=1.0)
 
 
 def fit_telluric(wavelength: np.ndarray, log_flux: np.ndarray, log_flux_error: np.ndarray,
-                 continuum: np.ndarray, initial_guess: dict, params: Sequence[str], priors: dict = None,
+                 continuum: np.ndarray, initial_guess: dict, params: Sequence[str], site: str, priors: dict = None,
                  shift_range: float = None, clip_sigma: float = 4.0) -> tuple[dict, dict]:
     """
     Fit the telluric model under a spectrum, ln f = C(lambda) + ln T(lambda).
@@ -121,9 +142,11 @@ def fit_telluric(wavelength: np.ndarray, log_flux: np.ndarray, log_flux_error: n
         Basis functions of the continuum C at `wavelength`, e.g. a B-spline design matrix. For a
         standard over its reference flux the continuum is the instrument response.
     initial_guess : dict
-        Starting values of all of the parameters.
+        Starting values of all of the parameters, and the AIRMASS.
     params : sequence of str
         The parameters to fit. The others are held at their starting values.
+    site : str
+        Site whose telluric grid the model is drawn from.
     priors : dict
         (mean, sigma) of a Gaussian prior on any of the free parameters.
     shift_range : float
@@ -150,7 +173,7 @@ def fit_telluric(wavelength: np.ndarray, log_flux: np.ndarray, log_flux_error: n
         shifts = np.arange(-shift_range, shift_range + 1.0, 1.0)
         chi2 = np.zeros(len(shifts))
         for i, shift in enumerate(shifts):
-            log_transmission = np.log(telluric_transmission(wavelength, {**initial_guess, 'TELSHIFT': shift}))
+            log_transmission = np.log(telluric_transmission(wavelength, {**initial_guess, 'TELSHIFT': shift}, site))
             coefficients, used = robust_linear_fit(continuum, log_flux - log_transmission, log_flux_error,
                                                    clip_sigma=clip_sigma)
             residuals = (log_flux - log_transmission - continuum @ coefficients) / log_flux_error
@@ -158,7 +181,7 @@ def fit_telluric(wavelength: np.ndarray, log_flux: np.ndarray, log_flux_error: n
         initial_guess['TELSHIFT'] = float(shifts[np.argmin(chi2)])
 
     def model_log_transmission(values):
-        return np.log(telluric_transmission(wavelength, {**initial_guess, **dict(zip(params, values))}))
+        return np.log(telluric_transmission(wavelength, {**initial_guess, **dict(zip(params, values))}, site))
 
     def model_residuals(values):
         return (log_flux - continuum @ values[:n_continuum]
