@@ -114,20 +114,8 @@ The telluric features are treated as a multiplicative correction to the red orde
 transmission through the dry air (O2) and the water vapor along the line of sight, convolved with a Gaussian and shifted
 in wavelength. The transmission comes from line-by-line models of the atmosphere at each site (LBLRTM, Clough et al.
 2005, JQSRT, 91, 233, run through TelFit, Gullikson et al. 2014, AJ, 148, 53) on a grid of columns, made by
-`scripts/make_telluric_grid.py` (`pip install banzai-floyds[telluric]` to rebuild it). The columns scale the optical
-depths of the individual lines before they are convolved, so each band deepens with the column as it physically does:
-the saturated bands (the A band and the 9400 Angstrom water band) grow more slowly than the weak ones. The width and the
-shift are those of the object rather than of the arc lines: a point source lights only its seeing disk and not the
-whole slit, so its lines are narrower than the arc lines and are offset by its position in the slit.
+`scripts/make_telluric_grid.py` (`pip install banzai-floyds[telluric]` to rebuild it). 
 
 For a flux standard, the zenith dry air column, the zenith precipitable water vapor, the width, and the shift are fit
 to the ratio of the standard to its reference flux, under a continuum with knots every 150 Angstroms, and the
-sensitivity is then fit with that telluric absorption taken out. The sensitivity's own spline is too stiff redward of
-6500 Angstroms: under it the bands absorb the misfit of the continuum, and the 9400 Angstrom band wants twice the water
-of the bluer bands. For every other frame the dry air column is that of its standard, along
-the frame's own airmass, and the width, shift, and precipitable water vapor are fit to the flux calibrated spectrum of
-the frame itself. The water vapor is fit under two continua, one stiff and one flexible enough to follow the broad
-features of a supernova. How much it differs between them is added to its uncertainty before it is combined with the
-water vapor of the standard, so a spectrum whose water vapor depends on how its continuum is modeled falls back to
-its standard. Frames with a median signal-to-noise per pixel below 10 redward of 6700 Angstroms take the columns and
-width of their standard, with no shift.
+sensitivity is then fit with that telluric absorption taken out. 
