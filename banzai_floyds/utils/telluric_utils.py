@@ -34,8 +34,8 @@ TELLURIC_REGIONS = [{'wavelength_min': 5000.0, 'wavelength_max': 5155.0, 'molecu
 
 # Parameters of the telluric model, named by the keyword each is saved under in the TELLURIC extension
 PARAMETERS = ('O2COLUMN', 'PWV', 'TELSHIFT', 'TELSIGMA')
-TELLURIC_KEYWORDS = {'O2COLUMN': 'Zenith dry air column over that of the site model',
-                     'PWV': '[mm] Zenith precipitable water vapor',
+TELLURIC_KEYWORDS = {'O2COLUMN': 'Zenith dry air column based on altitude model',
+                     'PWV': '[mm] best fit Zenith precipitable water vapor',
                      'TELSHIFT': '[Angstrom] Offset of the telluric lines',
                      'TELSIGMA': '[Angstrom] Gaussian sigma of the telluric lines',
                      'AIRMASS': 'Airmass the telluric columns are along'}
