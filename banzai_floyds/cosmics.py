@@ -62,6 +62,23 @@ def detect_cosmic_rays(image, sigclip: float, sigfrac: float, objlim: float,
     return ndimage.binary_fill_holes(cr_mask)
 
 
+def object_continuum(image, kernel_size: int) -> np.ndarray:
+    """Model the object using a running median along the dispersion axis so that the
+       object trace is not flagged as a cosmic ray
+
+    Parameters
+    ----------
+    image: FLOYDSObservationFrame with orders and a fitted background, in electrons
+    kernel_size: int width in pixels of the running median along the dispersion axis
+
+    Returns
+    -------
+    2d array of the smooth object signal inside the orders, zero outside them
+    """
+    residual = image.data - image.background
+    return ndimage.median_filter(residual, size=(1, kernel_size), mode='nearest') * (image.orders.data > 0)
+
+
 def flag_lampflat_cosmic_rays(image, sigclip: float = 8.0, sigfrac: float = 0.03,
                               objlim: float = 5.0, order_edge_buffer: int = 2) -> np.ndarray:
     """Flag cosmic rays in a lamp flat. Same detector as the science frames, higher threshold."""
@@ -87,12 +104,16 @@ class CosmicRayDetector(Stage):
     SIGFRAC = 0.03
     OBJLIM = 5.0
     ORDER_EDGE_BUFFER = 2
+    OBJECT_KERNEL_SIZE = 9
 
     def do_stage(self, image):
         # BackgroundFitter runs immediately before us, so image.background is the fitted sky, or None
         # when no object was detected to fit it around.
+        background = image.background
+        if background is not None:
+            background = background + object_continuum(image, self.OBJECT_KERNEL_SIZE)
         cr_mask = detect_cosmic_rays(image, self.SIGCLIP, self.SIGFRAC, self.OBJLIM,
-                                     self.ORDER_EDGE_BUFFER, background=image.background)
+                                     self.ORDER_EDGE_BUFFER, background=background)
         image.mask[cr_mask] |= 8
         update_binned_mask(image, cr_mask)
         logger.info(f'Flagged {cr_mask.sum()} cosmic-ray pixels', image=image)

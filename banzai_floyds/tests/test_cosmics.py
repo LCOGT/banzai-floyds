@@ -14,6 +14,13 @@ N_INJECTIONS = 2000
 MIN_COMPLETENESS = 0.85
 MAX_FALSE_DISCOVERY_RATE = 0.09
 
+# A trace peaking at 87000 electrons, a little brighter than the brightest flux standard in the
+# characterization set and still below saturation, at the width bright standards are usually taken at
+BRIGHT_FLUX = 4e5
+BRIGHT_PROFILE_FWHM = 5.0
+EXTRACTION_WINDOW_SIGMA = 2.5
+MAX_BRIGHT_TRACE_FLAGGED = 0.05
+
 
 def recovery_rates(frame, detectable: np.ndarray, injected: np.ndarray) -> tuple[float, float]:
     """Completeness and false discovery rate of the cosmic rays flagged in a frame."""
@@ -88,3 +95,30 @@ def test_cosmic_ray_recovery_on_a_defringed_frame():
     # Searching the defringed frame with its noise in the same units does as well as a frame with no fringing
     assert completeness >= MIN_COMPLETENESS
     assert false_discovery_rate <= MAX_FALSE_DISCOVERY_RATE
+
+
+def bright_trace_frame():
+    """A frame with an object bright enough that the curvature of its cross-section alone is many
+    sigma, which is what the detector mistakes for cosmic rays.
+    """
+    np.random.seed(923746)
+    frame = generate_fake_science_frame(include_sky=True, flat_spectrum=True,
+                                        flux_normalization=BRIGHT_FLUX, profile_fwhm=BRIGHT_PROFILE_FWHM)
+    y2d, x2d = np.indices(frame.data.shape)
+    in_order = frame.orders.data > 0
+    frame.background = Table({'x': x2d[in_order], 'y': y2d[in_order],
+                              'background': frame.input_sky[in_order]})
+    centers = np.zeros(frame.data.shape)
+    for index, center in enumerate(frame.input_profile_centers):
+        this_order = frame.orders.data == index + 1
+        centers[this_order] = (center(frame.wavelengths.data[this_order])
+                               + frame.orders.center(x2d)[index][this_order])
+    distance = np.abs(y2d - centers) / frame.input_profile_sigma
+    return frame, np.logical_and(in_order, distance < EXTRACTION_WINDOW_SIGMA)
+
+
+def test_a_bright_trace_is_not_flagged_as_cosmic_rays():
+    """The flanks of a bright trace are not cosmic rays, and are not flagged as them."""
+    frame, window = bright_trace_frame()
+    CosmicRayDetector(context.Context({})).do_stage(frame)
+    assert np.mean((frame.mask & 8)[window] > 0) < MAX_BRIGHT_TRACE_FLAGGED
