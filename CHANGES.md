@@ -35,6 +35,10 @@ Versions
 
 - Telluric fitting is now done before flux calibration. We allow
 the different molecule bands to vary independently now.
+- The telluric model is now built from line-by-line models of the atmosphere at each site (LBLRTM through TelFit,
+  made by scripts/make_telluric_grid.py) instead of scaling the low resolution Matheson (2000) template, so the weak
+  and saturated bands each scale with the column correctly. The TELLURIC header carries the zenith dry air column
+  (O2COLUMN) and precipitable water vapor in mm (PWV) in place of O2DEPTH and H2ODEPTH.
 - We now adopt an outlier rejection version of the Kelson 2-D B-spline method for the background fits.
 - The 1d files now carry both an optimal and an unweighted extraction. The SPECTRUM and EXTRACTED columns are renamed
   with explicit suffixes ('flux' is now 'flux_optimal' and 'flux_unweighted', 'fluxraw' is now 'fluxraw_optimal'

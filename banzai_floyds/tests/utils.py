@@ -3,7 +3,7 @@ from banzai_floyds.orders import Orders, order_region, smooth_order_weights, ord
 from banzai_floyds.utils.fitting_utils import fwhm_to_sigma, gauss
 from banzai_floyds.utils.profile_utils import profile_sigmas
 from banzai_floyds.utils.wavelength_utils import WavelengthSolution
-from banzai_floyds.utils.telluric_utils import estimate_telluric
+from banzai_floyds.utils.telluric_utils import telluric_transmission
 from scipy.interpolate import CloughTocher2DInterpolator
 from banzai_floyds.utils.flux_utils import airmass_extinction
 from banzai_floyds.utils.gaia_utils import GAIA_COLUMNS
@@ -378,8 +378,10 @@ def generate_fake_extracted_frame(do_telluric=False, do_sensitivity=True):
                                                        2 * np.ones_like(sensitivity_wavelengths, dtype=int)])})
 
     # Add the A and B bands
-    telluric = estimate_telluric(wavelengths, wavelength_solution.lsf_sigma_angstroms(1))
-    telluric_model = estimate_telluric(sensitivity_wavelengths, wavelength_solution.lsf_sigma_angstroms(1))
+    telluric_parameters = {'O2COLUMN': 1.0, 'PWV': 3.0, 'TELSHIFT': 0.0,
+                           'TELSIGMA': wavelength_solution.lsf_sigma_angstroms(1), 'AIRMASS': 1.0}
+    telluric = telluric_transmission(wavelengths, telluric_parameters, 'ogg')
+    telluric_model = telluric_transmission(sensitivity_wavelengths, telluric_parameters, 'ogg')
 
     telluric_data = Table({'telluric': telluric_model, 'wavelength': sensitivity_wavelengths})
     flux = input_flux.copy()
@@ -404,7 +406,7 @@ def generate_fake_extracted_frame(do_telluric=False, do_sensitivity=True):
         data[f'fluxraw_{weighting}'] = noisy_flux
         data[f'fluxrawerr_{weighting}'] = flux_error
 
-    header = fits.Header({'AIRMASS': 1.0, 'EXPTIME': exptime})
+    header = fits.Header({'AIRMASS': 1.0, 'EXPTIME': exptime, 'SITEID': 'ogg'})
     frame = FLOYDSObservationFrame([CCDData(np.zeros(orders.data.shape), header, name='SCI')], file_path='foo.fits')
     frame.orders = orders
     frame.add_or_update(order_coefficients_table(orders, len(orders.coeffs[0]) - 1))
@@ -412,6 +414,7 @@ def generate_fake_extracted_frame(do_telluric=False, do_sensitivity=True):
     frame.telluric = telluric_data
     frame.sensitivity = sensitivity_data
     frame.input_telluric = telluric[order_ids == 1]
+    frame.input_telluric_parameters = telluric_parameters
     frame.input_sensitivity = sensitivity
     frame.input_flux = input_flux
     frame.extracted = data   # Use the elevation of CTIO which is what the telluric correction is scaled to

@@ -31,7 +31,7 @@ from flux_calibration_results import robust_rms, measure_standard, assign_calibr
 from flux_calibration_results import LAST_EXTRACTION_STAGE
 from reduction_utils import reduce_to_stage, frame_metadata
 from report_utils import Report, write_reports
-from banzai_floyds.utils.telluric_utils import TELLURIC_REGIONS, estimate_telluric
+from banzai_floyds.utils.telluric_utils import TELLURIC_REGIONS, PARAMETERS, estimate_telluric
 from banzai_floyds.utils.flux_utils import standard_at_resolution
 from banzai_floyds.utils.fitting_utils import robust_legendre_fit, sigma_to_fwhm
 
@@ -55,8 +55,7 @@ FRAME_FIELDS = ['filename', 'object', 'kind', 'site', 'dayobs', 'slit', 'exptime
                 'calibrator', 'calibrator_object', 'calibrator_airmass', 'calibrator_dewpoint', 'airmass_ratio',
                 'delta_dewpoint', 'region', 'molecule']
 SMOOTHNESS_FIELDS = FRAME_FIELDS + ['dip', 'peak', 'rms_in', 'noise', 'scatter_in', 'scatter_out', 'note', 'error']
-MODEL_FIELDS = ['filename', 'object', 'site', 'dayobs', 'slit', 'exptime', 'airmass', 'dewpoint', 'O2DEPTH',
-                'H2ODEPTH', 'TELSHIFT', 'TELSIGMA']
+MODEL_FIELDS = ['filename', 'object', 'site', 'dayobs', 'slit', 'exptime', 'airmass', 'dewpoint', *PARAMETERS]
 
 _context = None
 
