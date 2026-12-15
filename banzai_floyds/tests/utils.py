@@ -1,6 +1,6 @@
 from banzai_floyds.frames import FLOYDSObservationFrame, FLOYDSCalibrationFrame
 from banzai_floyds.orders import Orders, order_region, smooth_order_weights, order_coefficients_table
-from banzai_floyds.utils.fitting_utils import fwhm_to_sigma, gauss
+from banzai_floyds.utils.fitting_utils import fwhm_to_sigma, sigma_to_fwhm, gauss
 from banzai_floyds.utils.profile_utils import profile_sigmas
 from banzai_floyds.utils.wavelength_utils import WavelengthSolution
 from banzai_floyds.utils.telluric_utils import telluric_transmission
@@ -72,6 +72,27 @@ def inject_cosmic_ray_stamps(frame, stamps: list, n_injections: int, rng: np.ran
     return signal / frame.uncertainty > detection_threshold, signal > 0
 
 
+def inject_dispersion_aligned_tracks(frame, n_tracks: int, rng: np.random.Generator, lengths: tuple = (5, 25),
+                                     significance: tuple = (15.0, 50.0)) -> np.ndarray:
+    """Add single-row tracks along the dispersion axis inside the orders, in place, and return where they are.
+
+    The default lengths are the ones a 1x9 running median along the dispersion axis reproduces.
+    """
+    tracks = np.zeros(frame.data.shape, dtype=bool)
+    rows, columns = np.nonzero(frame.orders.data > 0)
+    for _ in range(n_tracks):
+        index = rng.integers(len(rows))
+        length = rng.integers(lengths[0], lengths[1] + 1)
+        y, x0 = rows[index], columns[index]
+        x1 = min(x0 + length, frame.data.shape[1])
+        tracks[y, x0:x1] = True
+    tracks = np.logical_and(tracks, frame.orders.data > 0)
+    flux = rng.uniform(*significance, size=tracks.sum()) * frame.uncertainty[tracks]
+    frame.data[tracks] += flux
+    frame.uncertainty[tracks] = np.sqrt(frame.uncertainty[tracks] ** 2 + flux)
+    return tracks
+
+
 @lru_cache(maxsize=1)
 def load_fringe_pattern(path: str = FRINGE_PATTERN_PATH) -> dict:
     """Load the real fringe pattern harvested from a master fringe frame."""
@@ -119,6 +140,14 @@ def fit_smooth_fringe_spline(data, data_region):
     x, y = np.meshgrid(np.arange(data.shape[1]), np.arange(data.shape[0]))
     return CloughTocher2DInterpolator(np.array([x[data_region], y[data_region]]).T,
                                       data[data_region], fill_value=0.0)
+
+
+def set_up_profile(frame, gamma_ratio=0.0):
+    """Give a fake frame the profile the later stages need, from the values it was built with."""
+    domains = [center.domain for center in frame.input_profile_centers]
+    fwhms = [Legendre([sigma_to_fwhm(frame.input_profile_sigma)], domain=domain) for domain in domains]
+    gamma_ratios = [Legendre([gamma_ratio], domain=domain) for domain in domains]
+    frame.profile = frame.input_profile_centers, fwhms, gamma_ratios, None
 
 
 def generate_fake_science_frame(include_sky=False, flat_spectrum=True, fringe=False, fringe_offset=0,

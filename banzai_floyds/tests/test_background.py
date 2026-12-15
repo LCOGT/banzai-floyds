@@ -1,11 +1,11 @@
 from banzai_floyds.background import fit_background, background_degree, BackgroundFitter, adaptive_knots
 from banzai_floyds.background import uniform_knots
 from banzai_floyds.background import gap_degree
-from banzai_floyds.utils.fitting_utils import robust_legendre_fit, robust_linear_fit, fwhm_to_sigma, sigma_to_fwhm
+from banzai_floyds.utils.fitting_utils import robust_legendre_fit, robust_linear_fit, fwhm_to_sigma
 from banzai_floyds.utils.fitting_utils import gauss
 from banzai_floyds.cosmics import CosmicRayDetector
 from banzai_floyds.extract import set_extraction_region, Extractor
-from banzai_floyds.tests.utils import generate_fake_science_frame
+from banzai_floyds.tests.utils import generate_fake_science_frame, set_up_profile
 from banzai_floyds.utils.binning_utils import bin_data
 import numpy as np
 from numpy.polynomial.legendre import Legendre as NumpyLegendre
@@ -16,14 +16,6 @@ from banzai import context
 from numpy.polynomial.legendre import Legendre
 
 ORDER_EDGE_MARGIN = 2
-
-
-def set_up_profile(frame, gamma_ratio=0.0):
-    """Give a fake frame the profile the later stages need, from the values it was built with."""
-    domains = [center.domain for center in frame.input_profile_centers]
-    fwhms = [Legendre([sigma_to_fwhm(frame.input_profile_sigma)], domain=domain) for domain in domains]
-    gamma_ratios = [Legendre([gamma_ratio], domain=domain) for domain in domains]
-    frame.profile = frame.input_profile_centers, fwhms, gamma_ratios, None
 
 
 def sky_residuals(frame):
