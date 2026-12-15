@@ -1,16 +1,15 @@
 import warnings
 import numpy as np
 from banzai import context
-from banzai_floyds.tests.utils import generate_fake_science_frame
+from banzai_floyds.tests.utils import generate_fake_science_frame, set_up_profile
 from banzai_floyds.extract import Extractor, extract, set_extraction_region, CombinedExtractor
 from banzai_floyds.extract import horne_uncertainty, order_scale
 from banzai_floyds.utils.binning_utils import bin_data
 from collections import namedtuple
 from astropy.table import Table
-from banzai_floyds.utils.fitting_utils import sigma_to_fwhm, fwhm_to_sigma, gauss
+from banzai_floyds.utils.fitting_utils import fwhm_to_sigma, gauss
 from scipy.special import ndtr
 from banzai_floyds.utils.flux_utils import airmass_extinction
-from numpy.polynomial.legendre import Legendre
 from types import SimpleNamespace
 import pytest
 from banzai_floyds.trim import Trimmer
@@ -18,14 +17,6 @@ from banzai_floyds.flux import FluxSensitivity, FluxCalibrator
 from banzai_floyds.telluric import TelluricMaker, TelluricCorrector
 
 READ_NOISE = 6.5
-
-
-def set_up_profile(frame, gamma_ratio=0.0):
-    """Give a fake frame the profile the later stages need, from the values it was built with."""
-    domains = [center.domain for center in frame.input_profile_centers]
-    fwhms = [Legendre([sigma_to_fwhm(frame.input_profile_sigma)], domain=domain) for domain in domains]
-    gamma_ratios = [Legendre([gamma_ratio], domain=domain) for domain in domains]
-    frame.profile = frame.input_profile_centers, fwhms, gamma_ratios, None
 
 
 def make_binned_spectrum(flux: float, background: float, seed: int, n_bins: int = 2000, n_rows: int = 41,
