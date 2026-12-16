@@ -1,5 +1,6 @@
 import os
 import functools
+from datetime import timedelta
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -18,7 +19,8 @@ from banzai_floyds.utils.order_utils import get_order_2d_region
 from banzai_floyds.utils.wavelength_utils import WavelengthSolution, tilt_coordinates, gauss_hermite_residuals
 from banzai_floyds.arc_lines import arc_lines_table
 from banzai_floyds.utils.fitting_utils import gauss, gauss_hermite, fwhm_to_sigma, sigma_to_fwhm, parameter_variances
-from banzai_floyds.dbs import get_recent_lsf_params, add_lsf_params
+from banzai_floyds.dbs import get_recent_lsf_params, add_lsf_params, get_cal_record
+from banzai.dbs import cal_record_to_file_info
 from banzai_floyds.extract import extract, horne_uncertainty
 from banzai_floyds.utils.profile_utils import normalize_profile
 from astropy.table import Table, vstack
@@ -227,10 +229,22 @@ def match_features(flux, flux_error, fwhm, wavelength_solution, min_line_separat
 class WavelengthSolutionLoader(FLOYDSCalibrationUser):
     """
     Loads the wavelengths from the nearest Arc lamp (wavelength calibration) in the db.
+
+    An arc only uses them as a first guess, so it starts from scratch rather than from a solution older than
+    MAX_WARM_START_AGE.
     """
+    MAX_WARM_START_AGE = timedelta(days=183)
+
     @property
     def calibration_type(self):
         return 'ARC'
+
+    def get_calibration_file_info(self, image):
+        if image.obstype.upper() != 'ARC':
+            return super().get_calibration_file_info(image)
+        record = get_cal_record(image, self.calibration_type, self.master_selection_criteria,
+                                self.runtime_context.db_address, max_age=self.MAX_WARM_START_AGE)
+        return cal_record_to_file_info(record)
 
     def on_missing_master_calibration(self, image):
         if image.obstype.upper() == 'ARC':
@@ -708,7 +722,7 @@ def add_blends(data, uncertainty, mask, x, y, order_y, blended_lines, wavelength
             centroid_guess = float(matched[0])
         # We partially resolved the blend
         elif len(matched) > 1:
-            centroid_guess = _flux_weighted_centroid(flux_1d, int(round(grid[0])), matched, half_width)
+            centroid_guess = _flux_weighted_centroid(flux_1d, int(np.min(x)), matched, half_width)
         # No lines were matched near this feature, so move on
         else:
             continue

@@ -399,13 +399,6 @@ class FLOYDSObservationFrame(LCOObservationFrame):
     def altitude(self):
         return self.meta.get('ALTITUDE', None)
 
-    @property
-    def read_noise(self):
-        return self.meta.get('RDNOISE', 0.0)
-
-    @read_noise.setter
-    def read_noise(self, value):
-        self.meta['RDNOISE'] = value
 
 class FLOYDSCalibrationFrame(LCOCalibrationFrame, FLOYDSObservationFrame):
     def __init__(self, hdu_list: list, file_path: str, frame_id: int = None, grouping_criteria: list = None,
