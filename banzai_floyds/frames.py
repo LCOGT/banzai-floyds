@@ -491,6 +491,6 @@ class FLOYDSFrameFactory(LCOFrameFactory):
             for hdu in frame.ccd_hdus:
                 if hdu.gain == header_gain:
                     hdu.gain = gain
-                    hdu.read_noise = read_noise
+                    hdu.meta['RDNOISE'] = read_noise
                     hdu.uncertainty[:] = read_noise / gain
         return frame
