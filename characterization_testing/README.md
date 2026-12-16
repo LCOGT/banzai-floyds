@@ -39,5 +39,10 @@ the median-ratio and chi^2 scales, whether a constant is enough, and each order'
 windows with windows redward of the fringe cutoff, and lists every source each window finds. `--defringed` runs
 the same on the fringe corrected data.
 
+`gain_characterization.py` measures the read noise of each camera from the overscan of the lamp flats and the gain
+from the photon transfer curve of small patches at the blue end of the red order, using pairs of flats so that the
+fixed pattern cancels. It writes `gain_characterization.pdf`, one page per camera, and a CSV of the pairs and of the
+overscan of each flat.
+
 Note that you will need to export your archive token
 `export ARCHIVE_AUTH_TOKEN=your_token` to get all of the most recent data.

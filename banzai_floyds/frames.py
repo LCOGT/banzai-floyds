@@ -399,6 +399,13 @@ class FLOYDSObservationFrame(LCOObservationFrame):
     def altitude(self):
         return self.meta.get('ALTITUDE', None)
 
+    @property
+    def read_noise(self):
+        return self.meta.get('RDNOISE', 0.0)
+
+    @read_noise.setter
+    def read_noise(self, value):
+        self.meta['RDNOISE'] = value
 
 class FLOYDSCalibrationFrame(LCOCalibrationFrame, FLOYDSObservationFrame):
     def __init__(self, hdu_list: list, file_path: str, frame_id: int = None, grouping_criteria: list = None,
@@ -475,4 +482,17 @@ class FLOYDSFrameFactory(LCOFrameFactory):
                 if hdu.saturate is not None and int(hdu.saturate) == 38400:
                     hdu.saturate = 59000
                     hdu.max_linearity = 56000
+
+        # See gain_characterization.py for the script that produced these
+        # Coj were from lamp flats taken during the day on 2026-12-15
+        # The gain statistical errors were about +-0.01
+        MEASURED_GAINS = {'en06': (2.0, 1.80, 3.0), 'en12': (2.3, 2.11, 3.35)}
+
+        if frame.instrument.camera in MEASURED_GAINS:
+            header_gain, gain, read_noise = MEASURED_GAINS[frame.instrument.camera]
+            for hdu in frame.ccd_hdus:
+                if hdu.gain == header_gain:
+                    hdu.gain = gain
+                    hdu.meta['RDNOISE'] = read_noise
+                    hdu.uncertainty[:] = read_noise / gain
         return frame
