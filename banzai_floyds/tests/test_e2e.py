@@ -67,11 +67,11 @@ def run_reduce_individual_frames(filename_pattern, extra_checks=None):
         if extra_checks is not None:
             frame_passes = frame_passes and extra_checks(frame)
         if frame_passes:
-            messaging.post_to_archive_queue(frame['filename'], 
-                                             os.getenv('FITS_BROKER'),
-                                             exchange_name=os.getenv('FITS_EXCHANGE'),
-                                             frameid=frame['frameid'],
-                                             SITEID=frame['site'], INSTRUME=frame['instrument'])
+            messaging.post_to_archive_queue(frame['filename'],
+                                            os.getenv('FITS_BROKER'),
+                                            exchange_name=os.getenv('FITS_EXCHANGE'),
+                                            frameid=frame['frameid'],
+                                            SITEID=frame['site'], INSTRUME=frame['instrument'])
     celery_join()
     logger.info('Finished reducing individual frames for filenames: {filenames}'.format(filenames=filename_pattern))
 
@@ -179,7 +179,8 @@ class TestWavelengthSolutionCreation:
                 assert os.path.exists(expected_file)
 
     def test_if_wavelength_rmse_is_small(self):
-        # Regression guard: every order of every arc fit should land within 0.25 Angstrom RMSE which was the current best performance.
+        # Regression guard: every order of every arc fit should land within 0.25 Angstrom RMSE,
+        # which was the current best performance.
         test_data = ascii.read(DATA_FILELIST)
         for expected_file in expected_filenames(test_data):
             if 'a91' not in expected_file:
@@ -252,13 +253,15 @@ class TestFringeCreation:
                 if '__' != setting[:2] and not isinstance(getattr(settings, setting), ModuleType):
                     runtime_context[setting] = getattr(settings, setting)
 
-            observations = [{'request': {'configurations': [{'type': 'LAMPFLAT', 'instrument_configs': [{'exposure_count': 1}]}]}}]
+            observations = [{'request': {'configurations': [{'type': 'LAMPFLAT',
+                                                             'instrument_configs': [{'exposure_count': 1}]}]}}]
             instruments = banzai.dbs.get_instruments_at_site(site, runtime_context['db_address'])
             for instrument in instruments:
                 if 'FLOYDS' in instrument.type:
                     instrument_id = instrument.id
                     break
-            stack_calibrations.apply_async(args=('2000-01-01', '2100-01-01', instrument_id, 'LAMPFLAT', runtime_context, observations), 
+            stack_calibrations.apply_async(args=('2000-01-01', '2100-01-01', instrument_id, 'LAMPFLAT',
+                                                 runtime_context, observations),
                                            queue=os.environ['CELERY_TASK_QUEUE_NAME'])
         celery_join()
         logger.info('Finished stacking LAMPFLATs')

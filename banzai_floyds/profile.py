@@ -68,7 +68,8 @@ class ProfileStack:
     snr: float
 
 
-def stack_slit_profile(chunk: OrderChunk, *, exclude_edge: int, data_keyword: str = 'data') -> tuple:
+def stack_slit_profile(chunk: OrderChunk, *, exclude_edge: int, data_keyword: str = 'data',
+                       median: bool = False) -> tuple:
     """Shift every detector column in a chunk onto a common y-axis and add them.
 
     Parameters
@@ -79,6 +80,12 @@ def stack_slit_profile(chunk: OrderChunk, *, exclude_edge: int, data_keyword: st
         The number of pixels to exclude from the edges of the slit when stacking.
     data_keyword : str, optional
         Column of the binned data to stack.
+    median : bool, optional
+        Take the median of the columns instead of their inverse variance weighted mean. A cosmic ray only hits a
+        few columns, so it does not move the median, while a real object is in all of them. The error is the
+        asymptotic one of a median, σ² = 1 / (4 n f²) (Kendall & Stuart 1977), with f = Σ 1 / (sqrt(2π) σ_i) / n
+        the mean density of the n covering columns at their common center, so σ = sqrt(π n / 2) / Σ 1 / σ_i.
+        With equal noise in every column this is sqrt(pi / 2) times the error of the mean.
 
     Returns
     -------
@@ -126,6 +133,10 @@ def stack_slit_profile(chunk: OrderChunk, *, exclude_edge: int, data_keyword: st
     stacked = normalization > 0.0
     stacked_flux[stacked] = signal[stacked] / normalization[stacked]
     stacked_flux_error[stacked] = normalization[stacked] ** -0.5
+    if median:
+        stacked_flux[stacked] = np.nanmedian(np.where(covered, flux, np.nan)[:, stacked], axis=0)
+        n_columns = covered.sum(axis=0)[stacked]
+        stacked_flux_error[stacked] = np.sqrt(0.5 * np.pi * n_columns) / np.sqrt(inverse_variance).sum(axis=0)[stacked]
     return interp_y, stacked_flux, stacked_flux_error
 
 
@@ -252,14 +263,16 @@ def detect_point_sources_in_order(chunk: OrderChunk, initial_fwhm: float, min_sn
 
     Notes
     -----
-    Our detection algorithm is to combine about a hundred pixels of a wavelength region,
-    do a median filter along the y-axis to remove any smooth background component, and
+    Our detection algorithm is to take the median of the few hundred columns of a wavelength region (a median
+    because this runs before cosmic ray rejection, and a cosmic ray in a few columns could otherwise outshine the
+    object), do a median filter along the y-axis to remove any smooth background component, and
     then run a match filter to a Gaussian with provided fwhm to detect objects. This was found to be more
     stable than trying to simultaneously fit a background with a polynomial do a match filter. The median
     filter will smooth the object profile slightly so we should not
     use it for width estimation, but is symmetric so shouldn't affect the center.
     """
-    interp_y, stacked_flux, stacked_flux_error = stack_slit_profile(chunk, exclude_edge=exclude_edge)
+    # The detection runs before the cosmic ray rejection, so the columns are combined with a median
+    interp_y, stacked_flux, stacked_flux_error = stack_slit_profile(chunk, exclude_edge=exclude_edge, median=True)
     stacked_flux = remove_smooth_background(stacked_flux, initial_fwhm, median_kernel_fwhm)
 
     edge_margin = edge_margin_sigma * fwhm_to_sigma(initial_fwhm)
@@ -270,8 +283,8 @@ def detect_point_sources_in_order(chunk: OrderChunk, initial_fwhm: float, min_sn
     return peaks
 
 
-def detect_point_sources(binned_data: Table, orders, *, exclude_edge: int, wavelow: float = 5500.0,
-                         wavehigh: float = 5700.0, initial_fwhm: float = 6.0, min_snr: float = 5.0,
+def detect_point_sources(binned_data: Table, orders, detection_windows: dict[int, tuple[float, float]], *,
+                         exclude_edge: int, initial_fwhm: float = 6.0, min_snr: float = 5.0,
                          median_kernel_fwhm: float = 5.0,
                          edge_margin_sigma: float = 3.0) -> dict[int, list[dict]]:
     """Detect point-like sources in each order.
@@ -281,8 +294,8 @@ def detect_point_sources(binned_data: Table, orders, *, exclude_edge: int, wavel
     binned_data : Astropy Table
         The wavelength binned data in the orders.
     orders : Orders object
-    wavelow, wavehigh : float
-        The wavelength range to detect in, which has to fall in both orders.
+    detection_windows : dict[int, tuple[float, float]]
+        The wavelength range, in Angstroms, to detect over in each order, keyed by order id.
     initial_fwhm : float
         The expected FWHM of the profile in pixels.
     min_snr : float
@@ -298,9 +311,15 @@ def detect_point_sources(binned_data: Table, orders, *, exclude_edge: int, wavel
     -------
     dict[int, list[dict]]
         The sources found in each order, keyed by order id, brightest first.
+
+    Notes
+    -----
+    Each order gets its own window because there is no single range where both orders have throughput:
+    the blue order ends near 5600 Angstroms, about where the red order starts to be useful.
     """
     sources_by_order = {}
     for order_id, order_height in zip(orders.order_ids, orders.order_heights):
+        wavelow, wavehigh = detection_windows[order_id]
         chunk = OrderChunk(int(order_height), binned_data[binned_data['order'] == order_id], wavelow, wavehigh)
         sources_by_order[order_id] = detect_point_sources_in_order(chunk, initial_fwhm, min_snr,
                                                                    exclude_edge=exclude_edge,
@@ -309,38 +328,87 @@ def detect_point_sources(binned_data: Table, orders, *, exclude_edge: int, wavel
     return sources_by_order
 
 
-def choose_source_to_extract(sources_by_order: dict[int, list[dict]],
-                             snr_ratio: float = 0.8) -> dict[int, dict]:
-    """Pick which object to extract in each order. We choose the brightest object unless the top two objects
-    are within a few tens of percent of each other, then we choose the closest to center of the slit.
+def detect_over_windows(binned_data: Table, orders, windows: dict[int, list[tuple[float, float]]], *,
+                        exclude_edge: int, initial_fwhm: float, min_snr: float) -> dict[int, list[dict]]:
+    """Detect sources over several wavelength windows of each order, each source kept once.
+
+    A source found in more than one window (within one `initial_fwhm`) keeps its highest signal-to-noise detection,
+    including the wavelength it was detected at, so its trace starts where it is brightest.
+
+    Returns
+    -------
+    dict[int, list[dict]]
+        The sources found in each order in `windows`, keyed by order id, brightest first.
+    """
+    heights = dict(zip(orders.order_ids, orders.order_heights))
+    sources_by_order = {}
+    for order_id, order_windows in windows.items():
+        order_data = binned_data[binned_data['order'] == order_id]
+        peaks = []
+        for wavelow, wavehigh in order_windows:
+            chunk = OrderChunk(int(heights[order_id]), order_data, wavelow, wavehigh)
+            peaks += detect_point_sources_in_order(chunk, initial_fwhm, min_snr, exclude_edge=exclude_edge)
+        sources_by_order[order_id] = []
+        for peak in sorted(peaks, key=lambda peak: -peak['snr']):
+            if all(abs(peak['center'] - kept['center']) > initial_fwhm for kept in sources_by_order[order_id]):
+                sources_by_order[order_id].append(peak)
+    return sources_by_order
+
+
+def nearest_source(sources: list[dict], center: float, max_separation: float) -> dict | None:
+    """The source closest to `center`, if any is within `max_separation` pixels of it."""
+    nearby = [source for source in sources if abs(source['center'] - center) <= max_separation]
+    if not nearby:
+        return None
+    return min(nearby, key=lambda source: abs(source['center'] - center))
+
+
+def choose_source_to_extract(sources_by_order: dict[int, list[dict]], max_separation: float,
+                             snr_ratio: float = 0.8) -> tuple[dict[int, dict], list[int]]:
+    """Pick the object to extract, and find it in every order it was detected in.
 
     Parameters
     ----------
     sources_by_order : dict[int, list[dict]]
         The sources detected in each order, keyed by order id, each with at least 'center' and 'snr'.
+    max_separation : float
+        How far, in pixels, a source in another order can be from the chosen one and still be the same object.
     snr_ratio : float
         How close in signal-to-noise the runner up has to be for position to decide instead.
 
     Returns
     -------
-    dict[int, dict]
-        The source to extract in each order, leaving out any order that detected nothing.
-
-    Notes
-    -----
-    Acquisition puts the requested coordinates at the center of the slit,
-    so we choose that one if the sources are close to the same brightness (Set by the `snr_ratio` parameter).
+    point_sources : dict[int, dict]
+        The object in each order it was detected in, keyed by order id. Empty if nothing was detected in any order.
+    missing : list[int]
+        The orders with no detection of the object. They are not given a position from another order: the orders
+        image the slit at different scales and offsets, so a borrowed position is only a guess.
     """
-    chosen = {}
-    for order_id, point_sources in sources_by_order.items():
-        if len(point_sources) == 0:
+    candidates = {}
+    for order_id, sources in sources_by_order.items():
+        if len(sources) == 0:
             continue
-        ranked = sorted(point_sources, key=lambda peak: -peak['snr'])
+        ranked = sorted(sources, key=lambda peak: -peak['snr'])
         if len(ranked) > 1 and ranked[1]['snr'] / ranked[0]['snr'] > snr_ratio:
-            chosen[order_id] = min(ranked[:2], key=lambda peak: abs(peak['center']))
+            candidates[order_id] = min(ranked[:2], key=lambda peak: abs(peak['center']))
         else:
-            chosen[order_id] = ranked[0]
-    return chosen
+            candidates[order_id] = ranked[0]
+    if not candidates:
+        return {}, []
+
+    reference_order = max(candidates, key=lambda order_id: candidates[order_id]['snr'])
+    reference = candidates[reference_order]
+    point_sources = {reference_order: reference}
+    missing = []
+    for order_id, sources in sources_by_order.items():
+        if order_id == reference_order:
+            continue
+        match = nearest_source(sources, reference['center'], max_separation)
+        if match is None:
+            missing.append(order_id)
+        else:
+            point_sources[order_id] = match
+    return point_sources, sorted(missing)
 
 
 def chunks_from_detection(binned_data: Table, orders, point_sources: dict[int, dict],
@@ -925,7 +993,7 @@ def fit_shape_params(stacked_y: np.ndarray, stacked_flux: np.ndarray, stacked_fl
 
     Notes
     -----
-    The width is held fixed rather than fit with the shape. 
+    The width is held fixed rather than fit with the shape.
     The fits are generally not stable enough to overcome the covariance between the width and the shape.
     """
     sigma = fwhm_to_sigma(fwhm)
@@ -944,11 +1012,11 @@ def fit_shape_params(stacked_y: np.ndarray, stacked_flux: np.ndarray, stacked_fl
     initial_guess = [peak, center, 0.1 * MAX_GAMMA_RATIO, level, 0.0, 0.0]
     lower_bounds = [0.0, center - sigma, 0.0, -np.inf, -np.inf, -np.inf]
     upper_bounds = [np.inf, center + sigma, MAX_GAMMA_RATIO, np.inf, np.inf, np.inf]
-    best_fit, _ = robust_least_squares(residuals, initial_guess, (lower_bounds, upper_bounds),
-                                       huber_scale=huber_scale, clip_sigma=clip_sigma)
+    best_fit, used = robust_least_squares(residuals, initial_guess, (lower_bounds, upper_bounds),
+                                          huber_scale=huber_scale, clip_sigma=clip_sigma)
     if not best_fit.success:
         return np.nan, np.nan
-    gamma_ratio_error = float(np.sqrt(parameter_variances(best_fit)[2]))
+    gamma_ratio_error = float(np.sqrt(parameter_variances(best_fit, n_rejected=np.sum(np.logical_not(used)))[2]))
     return float(best_fit.x[2]), gamma_ratio_error
 
 
@@ -1176,6 +1244,13 @@ def no_object(image, message: str):
 
 
 class ProfileFitter(Stage):
+    """
+    Stage that fits the center, width, and shape of the object's profile in each order.
+
+    The object was found by ObjectDetector before the fringe correction. Here it is traced again on the
+    defringed data, starting from the same detections, so the profile follows the frame we extract from.
+    Only the orders the object was both detected and traced in get a profile and are extracted.
+    """
     STEP_SIZE = 25
     INITIAL_FWHM = 6.0
     # Maximum centroid error (in pixels) for a trace point to be included in the polynomial fit
@@ -1186,8 +1261,6 @@ class ProfileFitter(Stage):
     CENTER_ERROR_FLOOR = 0.05
     # Outlier rejection threshold (in robust standard deviations) for trace points
     N_SIGMA_CLIP = 4.0
-    # Matched filter s/n to detect the object in a stack of a few hundred columns
-    DETECTION_SNR = 10.0
     # Matched filter s/n to keep an individual trace measurement.
     CHUNK_SNR = 4.0
     # S/N at the FWHM points to keep the FWHM measurement reliable
@@ -1220,24 +1293,24 @@ class ProfileFitter(Stage):
 
     def do_stage(self, image):
         logger.info('Fitting profile centers and widths', image=image)
-        sources_by_order = detect_point_sources(image.binned_data, image.orders, exclude_edge=self.SLIT_EDGE_MARGIN,
-                                                initial_fwhm=self.INITIAL_FWHM, min_snr=self.DETECTION_SNR)
-        point_sources = choose_source_to_extract(sources_by_order)
-        image.meta['L1PNPEAK'] = (max(len(sources) for sources in sources_by_order.values()),
-                                  'Number of sources detected in the slit in order')
-        if len(point_sources) == 0:
+        point_sources = image.point_sources
+        if not point_sources:
             return no_object(image, 'No object was detected in the slit, so no profile was fit.')
 
         wavelength_domains = image.wavelengths.wavelength_domains
-        profile_center, trace_points = trace_object(
-            point_sources, image.binned_data, image.orders, self.INITIAL_FWHM,
-            self.STEP_SIZE, self.CHUNK_SNR, wavelength_domains, exclude_edge=self.SLIT_EDGE_MARGIN,
-            max_center_error=self.MAX_CENTER_ERROR, clip_sigma=self.N_SIGMA_CLIP,
-            max_chunk_shift=self.MAX_CHUNK_SHIFT, error_floor=self.CENTER_ERROR_FLOOR,
-            degree=self.runtime_context.PROFILE_TRACE_POLYNOMIAL_DEGREE
+        profile_center, trace_points = trace_detected_object(
+            image, point_sources, self.INITIAL_FWHM, self.runtime_context.PROFILE_TRACE_POLYNOMIAL_DEGREE
         )
-        if any(trace is None for trace in profile_center):
-            return no_object(image, 'The object was not traced in every order, so no profile was fit.')
+        image.object_orders = [order_id for order_id, trace in zip(image.orders.order_ids, profile_center)
+                               if trace is not None]
+        image.meta['L1XTRORD'] = (','.join(str(order_id) for order_id in image.object_orders),
+                                  'Orders the object was detected and traced in, which are extracted')
+        if not image.object_orders:
+            return no_object(image, 'The object was not traced in any order, so no profile was fit.')
+        untraced = [order_id for order_id in point_sources if order_id not in image.object_orders]
+        if untraced:
+            logger.warning(f'The object was detected but could not be traced in order(s) {untraced}, so they are '
+                           'not extracted.', image=image)
 
         star_records = get_star_profile_shape(image.dateobs, image.instrument, image.slit_width,
                                               self.runtime_context.db_address)
@@ -1270,16 +1343,127 @@ class ProfileFitter(Stage):
             wing_sigma=self.SHAPE_SIGMA, wing_snr=self.SHAPE_SNR,
             degree=self.runtime_context.PROFILE_SHAPE_POLYNOMIAL_DEGREE
         )
+        profile_fwhm, width_sources = only_object_orders(profile_fwhm, width_sources, image.orders.order_ids,
+                                                         image.object_orders)
+        profile_shape, shape_sources = only_object_orders(profile_shape, shape_sources, image.orders.order_ids,
+                                                          image.object_orders)
         if isolated_star and all(source == 'fit' for source in width_sources + shape_sources):
             record_star_profile(image, profile_fwhm, profile_shape, self.runtime_context.db_address)
 
         image.meta['L1ISOSTR'] = (isolated_star, 'Is the target an isolated star in Gaia?')
-        image.meta['L1FWHSRC'] = (','.join(width_sources), 'Width source per order: fit/star/line/guess')
-        image.meta['L1SHPSRC'] = (','.join(shape_sources), 'Shape source per order: fit/star/gaussian')
-        image.meta['L1PROFDG'] = (round(max(trace.effective_dof for trace in profile_center), 2),
+        image.meta['L1FWHSRC'] = (','.join(width_sources), 'Width source per order: fit/star/line/guess/none')
+        image.meta['L1SHPSRC'] = (','.join(shape_sources), 'Shape source per order: fit/star/gaussian/none')
+        image.meta['L1PROFDG'] = (round(max(trace.effective_dof for trace in profile_center if trace is not None), 2),
                                   'Effective free parameters in the trace center fit')
         image.meta['L1PROFSN'] = (max(point_source['snr'] for point_source in point_sources.values()),
                                   'Matched filter s/n of the object detected')
         image.meta['L1OBJDET'] = (True, 'Was an object detected in the slit?')
         image.profile = profile_center, profile_fwhm, profile_shape, trace_points
+        return image
+
+
+def only_object_orders(models: list, sources: list[str], order_ids, object_orders: list[int]) -> tuple[list, list]:
+    """Drop the models of the orders the object is not extracted in, which then have no profile at all."""
+    kept = [order_id in object_orders for order_id in order_ids]
+    return ([model if keep else None for model, keep in zip(models, kept)],
+            [source if keep else 'none' for source, keep in zip(sources, kept)])
+
+
+def trace_detected_object(image, point_sources: dict[int, dict], fwhm: float, degree: int) -> tuple:
+    """Trace the detected object in every order of a frame it was detected in.
+
+    Parameters
+    ----------
+    image : FLOYDSObservationFrame with binned data, orders, and wavelengths set
+    point_sources : dict[int, dict]
+        The object in each order it was detected in, from `choose_source_to_extract`.
+    fwhm : float
+        The expected FWHM of the profile in pixels.
+    degree : int
+        The degree of the trace polynomial.
+
+    Returns
+    -------
+    traces : list
+        The center of the object as a function of wavelength for each order, None where it was not detected or
+        could not be traced.
+    trace_points : astropy.table.Table
+        Every chunk measurement, from `trace_object`.
+    """
+    return trace_object(
+        point_sources, image.binned_data, image.orders, fwhm, ProfileFitter.STEP_SIZE, ProfileFitter.CHUNK_SNR,
+        image.wavelengths.wavelength_domains, exclude_edge=ProfileFitter.SLIT_EDGE_MARGIN,
+        max_center_error=ProfileFitter.MAX_CENTER_ERROR, clip_sigma=ProfileFitter.N_SIGMA_CLIP,
+        max_chunk_shift=ProfileFitter.MAX_CHUNK_SHIFT, error_floor=ProfileFitter.CENTER_ERROR_FLOOR, degree=degree
+    )
+
+
+class ObjectDetector(Stage):
+    """
+    Stage that finds the object in the slit, before anything that needs to know where it is.
+
+    Each order is searched over its own wavelength window, where it has throughput. The red order's window stays
+    blueward of FRINGE_CUTOFF_WAVELENGTH, so the detection does not depend on the fringe correction that uses it.
+    Past the detection, the trace walks into the fringed part of the red order. The fringes vary slowly across
+    the slit compared to the width of the profile, so they scale the flux in a chunk rather than move its
+    centroid, and the 25 column chunks span about one fringe period along the dispersion.
+
+    An object with no light in either window (a very red star, a heavily extinguished transient) is searched for
+    over RED_ONLY_WINDOWS.
+    """
+    # Wavelength range (in Angstroms) to detect over in each order. The red order's has to stay blueward of
+    # FRINGE_CUTOFF_WAVELENGTH. The blue order ends near 5600 Angstroms.
+    DETECTION_WINDOWS = {1: (5700.0, 6200.0), 2: (4600.0, 5400.0)}
+    RED_ONLY_WINDOWS = {1: [(6500.0, 7500.0), (7500.0, 9000.0)]}
+    # Matched filter s/n to detect the object in a stack of a few hundred columns
+    DETECTION_SNR = 10.0
+    INITIAL_FWHM = ProfileFitter.INITIAL_FWHM
+
+    def do_stage(self, image):
+        logger.info('Detecting the object in the slit', image=image)
+        sources_by_order = detect_point_sources(image.binned_data, image.orders, self.DETECTION_WINDOWS,
+                                                exclude_edge=ProfileFitter.SLIT_EDGE_MARGIN,
+                                                initial_fwhm=self.INITIAL_FWHM, min_snr=self.DETECTION_SNR)
+        red_only = not any(sources_by_order.values())
+        if red_only:
+            sources_by_order.update(detect_over_windows(image.binned_data, image.orders, self.RED_ONLY_WINDOWS,
+                                                        exclude_edge=ProfileFitter.SLIT_EDGE_MARGIN,
+                                                        initial_fwhm=self.INITIAL_FWHM, min_snr=self.DETECTION_SNR))
+        image.meta['L1DETRED'] = (red_only and any(sources_by_order.values()),
+                                  'Object only detected redward of the detection windows')
+        image.meta['L1PNPEAK'] = (max(len(sources) for sources in sources_by_order.values()),
+                                  'Number of sources detected in the slit in order')
+        # The orders image the slit at slightly different scales, a pixel or two apart, so one FWHM is
+        # enough to say two detections are the same object
+        image.point_sources, missing = choose_source_to_extract(sources_by_order, max_separation=self.INITIAL_FWHM)
+        if not image.point_sources:
+            image.meta['L1DETORD'] = ('', 'Orders the object was detected in')
+            image.object_traces = None
+            return no_object(image, 'No object was detected in the slit.')
+        # An order with nothing at the object's position in its usual window may still have it redward of it.
+        # Only a match to the object already chosen counts, so this never changes which object that is.
+        to_search = {order_id: windows for order_id, windows in self.RED_ONLY_WINDOWS.items() if order_id in missing}
+        if to_search:
+            reference = max(image.point_sources.values(), key=lambda source: source['snr'])
+            red_sources = detect_over_windows(image.binned_data, image.orders, to_search,
+                                              exclude_edge=ProfileFitter.SLIT_EDGE_MARGIN,
+                                              initial_fwhm=self.INITIAL_FWHM, min_snr=self.DETECTION_SNR)
+            for order_id, sources in red_sources.items():
+                match = nearest_source(sources, reference['center'], self.INITIAL_FWHM)
+                if match is not None:
+                    image.point_sources[order_id] = match
+                    missing.remove(order_id)
+        image.meta['L1DETORD'] = (','.join(str(order_id) for order_id in sorted(image.point_sources)),
+                                  'Orders the object was detected in')
+        if missing:
+            logger.warning(f'The object was not detected in order(s) {missing}, so they are not extracted.',
+                           image=image)
+        traces, _ = trace_detected_object(image, image.point_sources, self.INITIAL_FWHM,
+                                          self.runtime_context.PROFILE_TRACE_POLYNOMIAL_DEGREE)
+        # An order detected but too faint to trace before the fringe correction is held where it was detected
+        traces = [Legendre([image.point_sources[order_id]['center']], domain=list(domain))
+                  if trace is None and order_id in image.point_sources else trace
+                  for trace, order_id, domain in zip(traces, image.orders.order_ids,
+                                                     image.wavelengths.wavelength_domains)]
+        image.object_traces = traces
         return image

@@ -8,6 +8,49 @@ Versions
 1.1.0 (2026-06-03)
 ------------------
 
+- The object is now found by a new ObjectDetector stage that runs before the fringe correction,
+  instead of inside ProfileFitter. ProfileFitter traces the same detections again on the defringed
+  data. See the "Finding the Object and Correcting Its Fringes" docs page.
+- Each order is searched for the object over its own wavelength window (5700-6200 Angstroms in the
+  red, blueward of the fringing, and 4600-5400 in the blue), instead of 5500-5700 in both. The blue
+  order ends near 5600, so it used to miss objects that were clear in the red order.
+- The detection combines the columns with a median, so a cosmic ray in the window, which has not been
+  flagged yet, cannot be taken for the object.
+- The object is chosen in the order with the best detection and matched in the other, so both orders
+  extract the same object. An order where it cannot be detected or traced is not extracted, and the
+  1d spectrum is the other order alone (L1DETORD, L1XTRORD).
+- An object with no light in either detection window (a very red star, a heavily extinguished
+  transient) is searched for over 6500-9000 Angstroms in the red order (L1DETRED).
+- The blue order is scaled onto the red by a single scale fit across their overlap, with the errors of
+  both orders and outliers rejected (L1ORDSCL, L1ORDSCE), instead of the median of their ratio, which
+  read low at low S/N. The blue order is first smoothed to the red order's resolution, so emission
+  lines in the overlap (H beta, [O III]) no longer pull the scale down, by up to 30% on a faint
+  continuum.
+- A frame extracted in only one order is flux calibrated and combined. A blue-only frame gets unity
+  telluric transmission. A standard extracted in only one order does not become a master
+  sensitivity: it is calibrated with the existing master, or dropped if there is none.
+- The sky's fringe shift is fit only on pixels away from the object's trace. A bright object used to
+  set the sky's shift with its own fringes. The object's share of the flux is zeroed outside that
+  region, so cosmic rays and other sources do not pull in the object's pattern.
+- When the sky's fringes are too faint to fit, the object's fringe shift is now fit in y as well as x.
+- Frames with no object detected now reach the end of the pipeline and are written as a 2d file.
+  Trimmer, FluxSensitivity, FluxCalibrator, TelluricMaker, TelluricCorrector, and CombinedExtractor
+  skip a frame with nothing extracted instead of raising on it.
+
+- Telluric fitting is now done before flux calibration. We allow
+the different molecule bands to vary independently now.
+- The telluric model is now built from line-by-line models of the atmosphere at each site (LBLRTM through TelFit,
+  made by scripts/make_telluric_grid.py) instead of scaling the low resolution Matheson (2000) template, so the weak
+  and saturated bands each scale with the column correctly. The TELLURIC header carries the zenith dry air column
+  (O2COLUMN) and precipitable water vapor in mm (PWV) in place of O2DEPTH and H2ODEPTH.
+- We now adopt an outlier rejection version of the Kelson 2-D B-spline method for the background fits.
+- The 1d files now carry both an optimal and an unweighted extraction. The SPECTRUM and EXTRACTED columns are renamed
+  with explicit suffixes ('flux' is now 'flux_optimal' and 'flux_unweighted', 'fluxraw' is now 'fluxraw_optimal'
+  and 'fluxraw_unweighted', and likewise for the errors and background), so readers of the old names need updating.
+- The optimal extraction is now weighted by the variance of the model rather than of each pixel's own counts
+  (Horne 1986), which biased faint fluxes low by 0.1-0.4 sigma. Its uncertainty no longer carries an extra factor of
+  the summed profile weights, which made errors too small where pixels were masked.
+- Added tools/floyds_1d_to_iraf.py to convert 1d files into IRAF multispec files for splot.
 - Significant hardening to the profile fitting stage.
 - Significant hardening to fringe fitting code
 - Processed lamp flats now carry their own fringe pattern in a FRINGE extension, the way a stacked
@@ -15,6 +58,11 @@ Versions
   SCI extension holds the fitted lamp continuum (SCI x FRINGE returns the flat) and the CONTINUUM
   extension is gone. FringeContinuumFitter is replaced by the FringeExtractor stage.
 - Widened the fringe shift search window to +-8 pixels in x (matching y).
+- The fringe shift is now fit whenever the matched filter detects the pattern with a S/N of at least 10
+- Objects get their own fringe pattern: a second shift and an amplitude fit on the pixels where the
+  object is brighter than the sky. Frames taken through a slit wider than 2" fit the stacked
+  2" slit pattern (L1IDFRNO) for the object, because a wide slit smears the lamp's fringes but not a
+  compact object's.
 - Removed matched-filter 2D fit step from locating the order positions due to instabilities
 - Significant updates to the wavelength solution, removing the 2-d match filter approach to
   increase the robustness of the fit.

@@ -9,6 +9,7 @@ from astropy.coordinates import Angle
 from banzai_floyds.utils.profile_utils import load_profile_fits, profile_fits_to_data, profile_sigmas
 from banzai_floyds.utils.profile_utils import profile_gamma_ratios
 from banzai_floyds.utils.profile_utils import profile_fits_to_header
+from banzai_floyds.utils.telluric_utils import TELLURIC_KEYWORDS
 from astropy.table import Table
 from banzai_floyds import dbs
 from typing import Optional
@@ -27,6 +28,25 @@ class NoUsableFringePattern(Exception):
     """Raised when a fringe pattern has no pixels we could correct a frame with."""
 
 
+# CAT-RA/CAT-DEC come first since that is the object requested by the user
+RA_KEYWORDS = [('CAT-RA', 'hourangle'), ('RA', 'hourangle'), ('CRVAL1', 'degree')]
+DEC_KEYWORDS = [('CAT-DEC', 'degree'), ('DEC', 'degree'), ('CRVAL2', 'degree')]
+
+
+def header_coordinate(meta, keywords: list[tuple[str, str]]) -> float:
+    """The first of the (keyword, unit) pairs that parses as an angle, in degrees, or NaN if none does.
+
+    A keyword can be present but unusable (e.g. 'N/A'), so each one is tried in turn rather than only
+    falling back when it is missing.
+    """
+    for keyword, unit in keywords:
+        try:
+            return Angle(meta.get(keyword), unit=unit).deg
+        except (ValueError, TypeError):
+            continue
+    return np.nan
+
+
 def valid_fringe_pixels(fringe: np.ndarray) -> np.ndarray:
     """Pixels of a fringe pattern that carry real fringing rather than slit edges or division artifacts."""
     return np.logical_and(fringe > MIN_FRINGE_VALUE, fringe < MAX_FRINGE_VALUE)
@@ -42,6 +62,12 @@ class FLOYDSObservationFrame(LCOObservationFrame):
         self._extracted = None
         self._spectrum = None
         self._fringe = None
+        self.object_fringe = None
+        # Where ObjectDetector found the object, for the fringe correction and the profile fit
+        self.point_sources = None
+        self.object_traces = None
+        # The orders the object was detected or traced in, which are the ones extracted
+        self.object_orders = None
         self._sensitivity = None
         self._telluric = None
         self.background_windows = None
@@ -78,7 +104,10 @@ class FLOYDSObservationFrame(LCOObservationFrame):
         if 'FRINGE' in self:
             self.fringe = self['FRINGE'].data
         if 'TELLURIC' in self:
-            self.telluric = self['TELLURIC'].data
+            telluric = self['TELLURIC'].data
+            telluric.meta.update({keyword: self['TELLURIC'].meta[keyword] for keyword in TELLURIC_KEYWORDS
+                                  if keyword in self['TELLURIC'].meta})
+            self.telluric = telluric
         if 'SENSITIVITY' in self:
             self.sensitivity = self['SENSITIVITY'].data
         if 'SPECTRUM' in self:
@@ -163,7 +192,10 @@ class FLOYDSObservationFrame(LCOObservationFrame):
         self.binned_data['profile_sigma'] = 0.0
         # The background stage fits the object alongside the sky, so it needs the wings too
         self.binned_data['profile_gamma_ratio'] = 0.0
+        # An order the object was not found in has no profile, and keeps a profile_sigma of zero
         for order in [1, 2]:
+            if centers[order - 1] is None:
+                continue
             in_order = self.binned_data['order'] == order
             wavelengths = self.binned_data['wavelength'][in_order]
             center = centers[order - 1](wavelengths)
@@ -241,7 +273,9 @@ class FLOYDSObservationFrame(LCOObservationFrame):
     @telluric.setter
     def telluric(self, value):
         self._telluric = value
-        self.add_or_update(DataTable(value, name='TELLURIC', meta=fits.Header({})))
+        header = fits.Header([(keyword, value.meta[keyword], comment) for keyword, comment in TELLURIC_KEYWORDS.items()
+                              if keyword in value.meta])
+        self.add_or_update(DataTable(value, name='TELLURIC', meta=header))
 
     @property
     def sensitivity(self):
@@ -279,6 +313,16 @@ class FLOYDSObservationFrame(LCOObservationFrame):
             self.add_or_update(ArrayData(fringe.astype(np.float32), name='FRINGE', meta=fits.Header({})))
 
     @property
+    def fringe_correction(self) -> np.ndarray:
+        """What each pixel has been divided by to take out the fringing: the FRINGE pattern once FringeCorrector
+        has applied it, and 1 everywhere else."""
+        correction = np.ones(self.data.shape)
+        if self.fringe is not None and self.meta.get('L1STATFR') == 1:
+            applied = self.fringe > 0
+            correction[applied] = self.fringe[applied]
+        return correction
+
+    @property
     def wavelengths(self):
         return self._wavelengths
 
@@ -312,20 +356,7 @@ class FLOYDSObservationFrame(LCOObservationFrame):
 
     @property
     def ra(self):
-        # We use CAT-RA as the default since that is the object requested by the user
-        try:
-            coord = Angle(self.meta.get('CAT-RA'), unit='hourangle').deg
-        except (ValueError, TypeError):
-            # Fallback to RA and DEC
-            try:
-                coord = Angle(self.meta.get('RA'), unit='hourangle').deg
-            except (ValueError, TypeError):
-                # Fallback to CRVAL1 and CRVAL2
-                try:
-                    coord = Angle(self.meta.get('CRVAL1'), unit='degree').deg
-                except (ValueError, TypeError):
-                    coord = np.nan
-        return coord
+        return header_coordinate(self.meta, RA_KEYWORDS)
 
     @ra.setter
     def ra(self, value):
@@ -342,20 +373,7 @@ class FLOYDSObservationFrame(LCOObservationFrame):
 
     @property
     def dec(self):
-        # We use CAT-DEC as the default since that is the object requested by the user
-        try:
-            coord = Angle(self.meta.get('CAT-DEC'), unit='degree').deg
-        except (ValueError, TypeError):
-            # Fallback to RA and DEC
-            try:
-                coord = Angle(self.meta.get('DEC'), unit='degree').deg
-            except (ValueError, TypeError):
-                # Fallback to CRVAL1 and CRVAL2
-                try:
-                    coord = Angle(self.meta.get('CRVAL2'), unit='degree').deg
-                except (ValueError, TypeError):
-                    coord = np.nan
-        return coord
+        return header_coordinate(self.meta, DEC_KEYWORDS)
 
     @dec.setter
     def dec(self, value):

@@ -91,7 +91,7 @@ def correct_frame(path: str) -> tuple:
                 return path, None, f'{stage_name} rejected the frame'
             image = images[0]
 
-        continuum = fit_science_source_flux(image, cutoff)
+        continuum, _ = fit_science_source_flux(image, cutoff)
         measured = continuum > 0
         pattern = np.ones_like(image.data)
         pattern[measured] = raw_data[measured] / continuum[measured]

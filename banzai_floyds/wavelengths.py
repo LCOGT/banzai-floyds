@@ -19,7 +19,8 @@ from banzai_floyds.utils.wavelength_utils import WavelengthSolution, tilt_coordi
 from banzai_floyds.arc_lines import arc_lines_table
 from banzai_floyds.utils.fitting_utils import gauss, gauss_hermite, fwhm_to_sigma, sigma_to_fwhm, parameter_variances
 from banzai_floyds.dbs import get_recent_lsf_params, add_lsf_params
-from banzai_floyds.extract import extract
+from banzai_floyds.extract import extract, horne_uncertainty
+from banzai_floyds.utils.profile_utils import normalize_profile
 from astropy.table import Table, vstack
 from banzai.logs import get_logger
 
@@ -29,7 +30,7 @@ from banzai_floyds.utils.wavelength_utils import bin_order_to_1d
 logger = get_logger()
 
 
-# Shared pool for the per-row centroid fits in `_trace_centroids`. 
+# Shared pool for the per-row centroid fits in `_trace_centroids`.
 _TRACE_POOL = ThreadPoolExecutor(max_workers=min(8, (os.cpu_count() or 1)))
 
 
@@ -743,6 +744,9 @@ def build_centroid_and_residual_tables(line_tilts, wavelength_solution, used_lin
       wavelength minus the constant+slope part of the solution evaluated at the centroid), so
       diagnostics can read the curvature straight from the file instead of reconstructing it.
 
+    Both tables carry 'measured_wavelength_err', the centroid error propagated through the solution,
+    ``σ_λ = |dλ/dx| σ_x``. The catalog wavelengths are taken as exact, so this is also the residual's error.
+
     Parameters
     ----------
     line_tilts : Table
@@ -767,16 +771,17 @@ def build_centroid_and_residual_tables(line_tilts, wavelength_solution, used_lin
     centroids : Table
         One row per catalog line: 'order', 'reference_wavelength', 'blend', 'centroid' (x of that
         component at the order center), 'width' (fitting-window width in pixels), 'measured_wavelength',
-        and the tilt-fit columns 'centroid_err', 'tilt', 'tilt_err' (shared across a blend's components).
+        'measured_wavelength_err', and the tilt-fit columns 'centroid_err', 'tilt', 'tilt_err' (shared across a
+        blend's components).
     residuals : Table
         One row per fitted feature: 'order', 'reference_wavelength' (strength-weighted for blends),
-        'blend', 'centroid' (the composite centroid), 'centroid_err', 'measured_wavelength', 'residual',
-        'linear_subtracted_residual', 'tilt', 'tilt_err'.
+        'blend', 'centroid' (the composite centroid), 'centroid_err', 'measured_wavelength',
+        'measured_wavelength_err', 'residual', 'linear_subtracted_residual', 'tilt', 'tilt_err'.
     """
-    centroid_columns = ['order', 'reference_wavelength', 'blend', 'centroid', 'width',
-                        'measured_wavelength', 'centroid_err', 'tilt', 'tilt_err']
-    residual_columns = ['order', 'reference_wavelength', 'blend', 'centroid', 'centroid_err',
-                        'measured_wavelength', 'residual', 'linear_subtracted_residual', 'tilt', 'tilt_err']
+    centroid_columns = ['order', 'reference_wavelength', 'blend', 'centroid', 'width', 'measured_wavelength',
+                        'measured_wavelength_err', 'centroid_err', 'tilt', 'tilt_err']
+    residual_columns = ['order', 'reference_wavelength', 'blend', 'centroid', 'centroid_err', 'measured_wavelength',
+                        'measured_wavelength_err', 'residual', 'linear_subtracted_residual', 'tilt', 'tilt_err']
     centroid_rows = {column: [] for column in centroid_columns}
     residual_rows = {column: [] for column in residual_columns}
     catalog_wavelengths = np.asarray(used_lines['wavelength'], dtype=float)
@@ -788,6 +793,7 @@ def build_centroid_and_residual_tables(line_tilts, wavelength_solution, used_lin
         sigma = lsf_params_per_order[order - 1]['sigma']
         window_width = 2.0 * window_halfwidth * sigma
         wavelength_polynomial = wavelength_solution.wavelength_polynomials[order - 1]
+        dispersion_polynomial = wavelength_polynomial.deriv()
         # The linear (constant + slope) part of the solution: its first two Legendre coefficients.
         linear = Legendre(wavelength_polynomial.coef[:2], domain=wavelength_polynomial.domain)
         grid = np.arange(wavelength_polynomial.domain[0], wavelength_polynomial.domain[1] + 1, dtype=float)
@@ -804,7 +810,7 @@ def build_centroid_and_residual_tables(line_tilts, wavelength_solution, used_lin
                 continue   # this feature was not fit in this order
             tilt_row = order_tilts[np.argmax(match)]
             composite_centroid = tilt_row['centroid']
-            dispersion = wavelength_polynomial.deriv()(composite_centroid)
+            dispersion = dispersion_polynomial(composite_centroid)
             is_blend = len(component_wavelengths) > 1
 
             # For plotting purposes, the measured centroid for each
@@ -820,6 +826,8 @@ def build_centroid_and_residual_tables(line_tilts, wavelength_solution, used_lin
                 centroid_rows['centroid'].append(float(centroid))
                 centroid_rows['width'].append(float(window_width))
                 centroid_rows['measured_wavelength'].append(float(wavelength_polynomial(centroid)))
+                centroid_rows['measured_wavelength_err'].append(
+                    float(np.abs(dispersion_polynomial(centroid)) * tilt_row['centroid_err']))
                 centroid_rows['centroid_err'].append(tilt_row['centroid_err'])
                 centroid_rows['tilt'].append(tilt_row['tilt'])
                 centroid_rows['tilt_err'].append(tilt_row['tilt_err'])
@@ -832,6 +840,7 @@ def build_centroid_and_residual_tables(line_tilts, wavelength_solution, used_lin
             residual_rows['centroid'].append(float(composite_centroid))
             residual_rows['centroid_err'].append(tilt_row['centroid_err'])
             residual_rows['measured_wavelength'].append(measured_wavelength)
+            residual_rows['measured_wavelength_err'].append(float(np.abs(dispersion) * tilt_row['centroid_err']))
             residual_rows['residual'].append(measured_wavelength - mean_wavelength)
             residual_rows['linear_subtracted_residual'].append(mean_wavelength - float(linear(composite_centroid)))
             residual_rows['tilt'].append(tilt_row['tilt'])
@@ -871,7 +880,7 @@ def _invert_wavelength_polynomial(x_of_wavelength, domain, dispersion_guess, deg
     Invert x(wavelength) to get wavelength(x) as a Legendre polynomial over the order domain.
 
     Evaluates `x_of_wavelength` on a dense wavelength grid (padded beyond the measured range so the
-    sampled x values cover the full order `domain`), then fits wavelength as a function of x. 
+    sampled x values cover the full order `domain`), then fits wavelength as a function of x.
 
     Parameters
     ----------
@@ -1167,8 +1176,12 @@ class CalibrateWavelengths(Stage):
         # Extract the data
         binned_data = bin_data(image.data, image.uncertainty, image.wavelengths, image.orders)
         binned_data['background'] = 0.0
-        binned_data['weights'] = 1.0
+        # A flat profile makes the unweighted extraction the sum down each column
+        x2d, y2d = np.meshgrid(np.arange(image.data.shape[1]), np.arange(image.data.shape[0]))
+        flat_profile = normalize_profile((image.orders.data > 0).astype(float), image.orders, x2d)
+        binned_data['weights'] = flat_profile[binned_data['y'].astype(int), binned_data['x'].astype(int)]
         binned_data['extraction_window'] = True
+        binned_data['uncertainty'] = horne_uncertainty(binned_data, image.primary_hdu.read_noise)
         image.extracted = extract(binned_data)
 
         # Make sure the line shape hasn't changed dramatically (which would indicate bad fits); if it

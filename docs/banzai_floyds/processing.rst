@@ -51,16 +51,39 @@ For flat field frames, we use a higher `sigclip` value to avoid flagging the fri
 Since flats are generally short, there are likely few cosmic ray hits anyway.
 For this same reason, we do not apply cosmic ray rejection to the arcs.
 
+Object Detection
+----------------
+The object is found before the fringe correction, because the fringe correction needs to know which pixels are the
+object's. Each order is searched over its own wavelength window where it has throughput, and the red order's window is
+blueward of the fringing. The columns in each window are combined with a median, so a cosmic ray, which has not been
+flagged yet, is not mistaken for the object. The object is chosen in the order with the best detection and matched in
+the other order. An order the object is not both detected and traced in is not extracted; it is never given the
+other order's position in the slit. See :doc:`object-detection` for the details.
+
 Fringe Correction
 -----------------
 We have found that the fringe pattern shifts on the chip likely due to flexure. Oddly though, the fringe pattern
 movement is not correlated with the position of the orders on the chip. We stack all lampflat frames taken in the 
 past three days, shifting them to achieve more coverage of the fringe pattern than any single frame alone. We then
 use a match filter to find the best fringe pattern removal of the science frame, dividing out the stacked frame.
+The shift is only fit if the match filter detects the pattern with a signal-to-noise of at least 10. Otherwise the
+pattern is applied unshifted.
+
+The sky fills the slit like the lamp does, but an object narrower than the slit puts a smaller range of wavelengths
+on each pixel. Its fringes are stronger than the flat's and are displaced along the dispersion by where it sits in the
+slit, so we fit a second shift and an amplitude on the pixels where the object is brighter than the sky. For slits
+wider than 2", where the lamp's fringes are smeared out, the object is fit with the stacked 2" slit fringe frame
+instead. Each pixel is then corrected with the two patterns in proportion to its object and sky flux.
+
+Pixels near the object's trace are left out of the fit for the sky's shift. Otherwise a bright object would set the
+sky's shift with its own, displaced fringes. The object's share of the flux in each pixel is measured from the data:
+the median of the slit at each wavelength is the sky, and the rest, smoothed along each slit row, is the object. See
+:doc:`object-detection` for how the two patterns are fit and combined.
 
 Profile Fitting
 ---------------
-To estimate the center of the profile that we want to extract, we perform a match filter with a Gaussian, fixing Gaussian's
+The profile fit starts from the object detected before the fringe correction and traces it again on the defringed
+data. To estimate the center of the profile that we want to extract, we perform a match filter with a Gaussian, fixing Gaussian's
 width. We fit in bins of 25 columns to increase the signal to noise over a single column but to maintain small enough steps
 to fully characterize any spatial variation. We perform a standard least squares fit to estimate width of the profile
 again taking 25 column steps to handle low signal to noise spectra.
@@ -74,14 +97,25 @@ background variations, and handles fitting instabilities when attempting a fit o
 
 Extraction
 ----------
-We perform an optimal extraction ala Horne 1986, PASP, 98, 609. 
+We perform both an optimal extraction ala Horne 1986, PASP, 98, 609, and an unweighted extraction. The optimal
+extraction weights each pixel by the profile over the variance of the model of its counts rather than of its observed
+counts, which would bias faint fluxes low. The unweighted extraction sums the extraction window and divides by the
+fraction of the profile it covers. See the data products page for the details.
  
 
 Flux Calibration and Telluric Correction
 ----------------------------------------
 Flux standards are observed periodically and are calibrated with known reference fluxes. The `README` in the 
-`banzai_floyds/data/standards` directory provides more details. The telluric features are treated as a multiplicative 
-correction and are based on the same flux standard observations. The initial sensitivity function to disentangle the 
-telluric and QE effects are estimated using the telluric spectrum from Matheson 2000, AJ, 120, 1499. We adopt the 
+`banzai_floyds/data/standards` directory provides more details. We adopt the
 coarse atmospheric attenuation curve from the Apache Point Observatory which is then corrected for elevation and airmass
 of the observation.
+
+The telluric features are treated as a multiplicative correction to the red order. The correction is a model of the
+transmission through the dry air (O2) and the water vapor along the line of sight, convolved with a Gaussian and shifted
+in wavelength. The transmission comes from line-by-line models of the atmosphere at each site (LBLRTM, Clough et al.
+2005, JQSRT, 91, 233, run through TelFit, Gullikson et al. 2014, AJ, 148, 53) on a grid of columns, made by
+`scripts/make_telluric_grid.py` (`pip install banzai-floyds[telluric]` to rebuild it). 
+
+For a flux standard, the zenith dry air column, the zenith precipitable water vapor, the width, and the shift are fit
+to the ratio of the standard to its reference flux, under a continuum with knots every 150 Angstroms, and the
+sensitivity is then fit with that telluric absorption taken out. 
