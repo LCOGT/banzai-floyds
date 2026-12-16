@@ -16,10 +16,8 @@ jobs:
           persist-credentials: false
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v4.2.1
-        with:
-          extras: "uv"
-      
+        run: uv build --wheel
+
       - uses: actions/upload-artifact@v4
         with:
           name: cibw-wheels-ubuntu-latest-0
