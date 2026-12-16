@@ -15,10 +15,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build wheels
-        uses: pypa/cibuildwheel@v4.2.1
-        with:
-          extras: "uv"
+      - name: Build wheel
+        run: pipx run build --wheel --outdir wheelhouse
       
       - uses: actions/upload-artifact@v4
         with:
