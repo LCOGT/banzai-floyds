@@ -484,7 +484,9 @@ class FLOYDSFrameFactory(LCOFrameFactory):
                     hdu.max_linearity = 56000
 
         # See gain_characterization.py for the script that produced these
-        MEASURED_GAINS = {'en06': (2.0, 1.80, 3.0), 'en12': (2.3, 2.125, 3.35)}
+        # Coj were from lamp flats taken during the day on 2026-12-15
+        # The gain statistical errors were about +-0.01
+        MEASURED_GAINS = {'en06': (2.0, 1.80, 3.0), 'en12': (2.3, 2.11, 3.35)}
 
         if frame.instrument.camera in MEASURED_GAINS:
             header_gain, gain, read_noise = MEASURED_GAINS[frame.instrument.camera]
