@@ -21,16 +21,16 @@ from process_arcs import download_frames
 from reduction_utils import frame_title
 
 
-def raw_frame_paths(pattern: str, skip_download: bool) -> list:
+def raw_frame_paths(pattern: str, skip_download: bool, suffix: str = 'e00') -> list:
     """The raw frames to run over, downloading the archive query windows first unless told not to."""
     if not skip_download:
         if 'ARCHIVE_AUTH_TOKEN' not in os.environ:
             print('ARCHIVE_AUTH_TOKEN is not set; skipping the archive download', file=sys.stderr)
         else:
-            download_frames('e00')
+            download_frames(suffix)
     paths = sorted(glob(pattern), key=os.path.basename)
     if not paths:
-        raise SystemExit(f'No raw science frames match {pattern}.')
+        raise SystemExit(f'No raw frames match {pattern}.')
     return paths
 
 
