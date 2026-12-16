@@ -1,7 +1,7 @@
 from banzai_floyds.wavelengths import linear_wavelength_solution, identify_peaks, correlate_peaks
 from banzai_floyds.wavelengths import refine_peak_centers, CalibrateWavelengths
 from banzai_floyds.wavelengths import fit_unblended_arc_lines, add_blends, fit_wavelength_solution
-from banzai_floyds.wavelengths import fit_feature_tilts, fit_tilt_polynomial
+from banzai_floyds.wavelengths import fit_feature_tilts, fit_tilt_polynomial, WavelengthSolutionLoader
 from banzai_floyds.utils.fitting_utils import gauss_hermite
 import numpy as np
 from astropy.table import Table
@@ -15,9 +15,10 @@ from banzai.data import CCDData
 from astropy.io import fits
 from banzai_floyds.utils.wavelength_utils import tilt_coordinates, WavelengthSolution
 from banzai_floyds.utils.fitting_utils import gauss, fwhm_to_sigma, sigma_to_fwhm
-from banzai_floyds.dbs import create_db, add_lsf_params
+from banzai_floyds.dbs import create_db, add_lsf_params, save_calibration_info, FLOYDSCalibrationImage
 from banzai_floyds import settings
 from types import SimpleNamespace
+from datetime import datetime
 import tempfile
 
 # 2"-slit line FWHMs (pixels) used to build the fake ogg arc and seed its bootstrap LSF. These used
@@ -481,6 +482,56 @@ def test_add_blends_fits_a_doublet():
     rectified_position = (mean_wavelength - lam0) / dispersion
     residuals = [abs(c['x'] - (rectified_position - c['order_y'] * tan_tilt)) for c in centroids]
     assert np.max(residuals) < 0.25
+
+
+def test_add_blends_with_a_warm_start_from_another_order_domain():
+    # The order moves when the spectrograph is realigned, so a warm start can cover a different range of x than the arc
+    lsf = {'sigma': 4.3, 'h3': 0.0, 'h4': 0.0}
+    dispersion, lam0 = 3.485, 4480.0
+    nx, ny = 1550, 20
+    columns = np.arange(nx)
+    warm_start = Legendre((lam0, dispersion), domain=(-1, 1)).convert(domain=(55, nx + 54))
+    lines = arc_lines.arc_lines_table()
+    lines = lines[np.logical_and(lines['used'], np.logical_and(lines['wavelength'] > 6900, lines['wavelength'] < 7800))]
+    positions = (np.array(lines['wavelength']) - lam0) / dispersion
+    y2d, x2d = np.mgrid[0:ny, 0:nx]
+    order_y = (y2d - ny / 2.0).astype(float)
+    spectrum = np.sum([gauss(columns, position, lsf['sigma']) * 1e5 * strength
+                       for position, strength in zip(positions, lines['strength'])], axis=0)
+    data = np.tile(spectrum, (ny, 1)) + np.random.default_rng(5).normal(0.0, 10.0, (ny, nx))
+    uncertainty = np.sqrt(np.abs(data) + 100.0)
+
+    centroids = add_blends(data, uncertainty, np.zeros((ny, nx), dtype=int), x2d.astype(float), y2d.astype(float),
+                           order_y, lines, warm_start, lsf, 0.0, data[ny // 2], detected_peaks=positions,
+                           matched_wavelengths=np.array(lines['wavelength']))
+    centroids = Table(centroids)
+    assert len(np.unique(centroids['wavelength'])) == 4
+    # Each blend is centered on its own lines rather than on a neighbor
+    for blend in centroids.group_by('wavelength').groups:
+        residuals = blend['x'] - (blend['wavelength'] - lam0) / dispersion
+        assert abs(np.median(residuals)) < 0.5
+
+
+def test_arcs_do_not_warm_start_from_old_solutions():
+    with tempfile.TemporaryDirectory() as directory:
+        db_address = f'sqlite:///{directory}/test.db'
+        create_db(db_address)
+        save_calibration_info(FLOYDSCalibrationImage(
+            type='ARC', filename='arc.fits', filepath=directory, instrument_id=1, is_master=True, is_bad=False,
+            dateobs=datetime(2022, 4, 18), good_after=datetime(1000, 1, 1), good_until=datetime(3000, 1, 1),
+            public_date=datetime(2022, 4, 18), attributes={'slit_width': '6.0'}), db_address)
+        stage = WavelengthSolutionLoader(context.Context({'db_address': db_address,
+                                                          'CALIBRATION_SET_CRITERIA': {'ARC': ['slit_width']}}))
+
+        def selected(obstype, dateobs):
+            image = SimpleNamespace(obstype=obstype, dateobs=dateobs, blockid=1, proposal='science', slit_width=6.0,
+                                    instrument=SimpleNamespace(id=1))
+            return stage.get_calibration_file_info(image)
+
+        assert selected('ARC', datetime(2022, 8, 1))['filename'] == 'arc.fits'
+        assert selected('ARC', datetime(2026, 6, 1)) is None
+        # A science frame has no other source of wavelengths, so it takes the nearest arc however old
+        assert selected('SPECTRUM', datetime(2026, 6, 1))['filename'] == 'arc.fits'
 
 
 def test_fit_wavelength_solution_recovers_curved_dispersion():

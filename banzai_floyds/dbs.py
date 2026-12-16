@@ -385,7 +385,7 @@ def get_order_height(instrument, dateobs, slit_width, db_address):
 
 
 def get_cal_record(image: FLOYDSCalibrationImage, calibration_type: str, selection_criteria: list, db_address: str,
-                   overrides: dict = None):
+                   overrides: dict = None, max_age: datetime.timedelta = None):
     """Search for the best calibration frame to use
 
     image: FLOYDSObservationFrame
@@ -398,6 +398,8 @@ def get_cal_record(image: FLOYDSCalibrationImage, calibration_type: str, selecti
         The address of the database to use (SQLAlchemy format)
     overrides: dict
         Values to match for any of the selection criteria in place of the image's own, e.g. another slit width
+    max_age: timedelta
+        If given, only use calibrations taken within this long of the image, before or after
 
     Notes
     -----
@@ -420,6 +422,9 @@ def get_cal_record(image: FLOYDSCalibrationImage, calibration_type: str, selecti
 
     calibration_criteria &= FLOYDSCalibrationImage.good_after <= image.dateobs
     calibration_criteria &= FLOYDSCalibrationImage.good_until >= image.dateobs
+    if max_age is not None:
+        calibration_criteria &= FLOYDSCalibrationImage.dateobs >= image.dateobs - max_age
+        calibration_criteria &= FLOYDSCalibrationImage.dateobs <= image.dateobs + max_age
 
     calibration_image = None
     with get_session(db_address=db_address) as db_session:
